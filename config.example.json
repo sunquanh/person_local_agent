@@ -25,10 +25,19 @@
   },
   "memory": {
     "extract": true,
-    "idle_s": 15
+    "idle_s": 15,
+    "semantic_recall": false
   },
   "prompt": {
     "role": "",
-    "rules": []
+    "rules": [],
+    "strong_model_mode": false
+  },
+  "security": {
+    "honeytoken": true
+  },
+  "logging": {
+    "level": "INFO",
+    "console_level": "WARNING"
   }
 }

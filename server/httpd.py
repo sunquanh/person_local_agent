@@ -297,7 +297,9 @@ class AgentServer:
 
         self.ws = Workspace(w.get('root', os.path.expanduser('~/工作台')),
                             max_upload_mb=self.max_upload_mb)
-        logsetup.setup(self.ws.root)
+        _lgc = config.get('logging', {}) or {}
+        logsetup.setup(self.ws.root, level=_lgc.get('level', 'INFO'),
+                       console_level=_lgc.get('console_level', 'WARNING'))
         self._start_ts = time.time()
 
         # ── API Key：内存存明文，磁盘永远只存 ENC: ─────────────────
@@ -320,7 +322,9 @@ class AgentServer:
                             if str(r).strip()]
         from agent.rag import Rag
         self.rag = Rag(w.get('root', '') or str(self.ws.root))
-        self.memory = Memory(str(self.ws.root / '.agent' / 'memory.db'))
+        self.memory = Memory(
+            str(self.ws.root / '.agent' / 'memory.db'),
+            semantic=bool((config.get('memory', {}) or {}).get('semantic_recall', False)))
         self.sessions = SessionManager(str(self.ws.root / '.agent'))
         from server.runs import RunRegistry
         self.runs = RunRegistry(root=str(self.ws.root / '.agent' / 'runs'))
@@ -615,6 +619,9 @@ class AgentServer:
             auto_approve=sec.get('auto_approve') or {},
             session_allow=self.session_allow,
             role_text=self.agent_role, rules=self.agent_rules,
+            honeytoken=bool(sec.get('honeytoken', True)),
+            strong_model=bool((self.config.get('prompt', {}) or {})
+                              .get('strong_model_mode', False)),
             ctx=ctx, vision=bool(m.get('vision', False)),
             context_window=int(m.get('context_window', 0) or 0),
             max_turns=int(limits.get('max_turns', 25) or 25))
@@ -643,6 +650,9 @@ class AgentServer:
             auto_approve=sec.get('auto_approve') or {},
             session_allow=self.session_allow,
             role_text=self.agent_role, rules=self.agent_rules,
+            honeytoken=bool(sec.get('honeytoken', True)),
+            strong_model=bool((self.config.get('prompt', {}) or {})
+                              .get('strong_model_mode', False)),
             ctx=ctx, vision=bool(m.get('vision', False)),
             context_window=int(m.get('context_window', 0) or 0),
             max_turns=int(limits.get('max_turns', 25) or 25))

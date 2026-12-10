@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""统一日志（纯标准库）：控制台 + 工作台 .agent/logs/app.log 滚动文件。
+"""统一日志（纯标准库 logging，不引入 loguru 等新依赖）。
 
 离线机排障的核心：控制台一关就没了的场景，日志必须落盘。
+- 统一格式：时间 级别 [模块] 消息，控制台与文件同格式
+- 级别分流：文件收 level 以上（默认 INFO），控制台只收 console_level
+  以上（默认 WARNING，避免刷屏）；config logging.level/console_level 可调
 - RotatingFileHandler：单文件 2MB，保留 3 份，编码 utf-8（Windows 下必须显式指定）
 - 全局只初始化一次；重复调用直接返回同一个 logger
 - tail() 供 /api/logs 与设置页「查看日志」使用
+取舍：loguru 的彩色输出/装饰器确实好用，但要用户多装一个依赖、离线机
+还要想办法传 wheel；标准库已覆盖格式/分级/滚动，收益不抵安装负担。
 """
 import logging
 import logging.handlers
@@ -20,18 +25,35 @@ _FMT = logging.Formatter('%(asctime)s %(levelname)-5s [%(name)s] %(message)s',
                          '%Y-%m-%d %H:%M:%S')
 
 
-def setup(root=None, level=logging.INFO):
-    """初始化日志。root=工作台根目录（日志落 <root>/.agent/logs/app.log）。"""
+def _parse_level(value, default):
+    """级别名/数字 -> logging 级别；认不出回退 default（日志配置错不能拖垮启动）。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lv = logging.getLevelName(value.strip().upper())
+        if isinstance(lv, int):
+            return lv
+    return default
+
+
+def setup(root=None, level=logging.INFO, console_level=logging.WARNING):
+    """初始化日志。root=工作台根目录（日志落 <root>/.agent/logs/app.log）。
+
+    level=文件（及 logger 总闸）级别，console_level=控制台级别，
+    两者都接受 'DEBUG'/'INFO' 等字符串（config 直传）。
+    """
     global _ready, _file_path
+    level = _parse_level(level, logging.INFO)
+    console_level = _parse_level(console_level, logging.WARNING)
     with _lock:
         lg = logging.getLogger(ROOT_NAME)
         if _ready:
             return lg
-        lg.setLevel(level)
+        lg.setLevel(min(level, console_level))
         lg.propagate = False
         sh = logging.StreamHandler()
         sh.setFormatter(_FMT)
-        sh.setLevel(logging.WARNING)      # 控制台只留警告以上，避免刷屏
+        sh.setLevel(console_level)        # 控制台默认只留警告以上，避免刷屏
         lg.addHandler(sh)
         if root:
             try:
@@ -41,6 +63,7 @@ def setup(root=None, level=logging.INFO):
                 fh = logging.handlers.RotatingFileHandler(
                     p, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
                 fh.setFormatter(_FMT)
+                fh.setLevel(level)
                 lg.addHandler(fh)
                 _file_path = p
             except Exception as e:      # 日志不可用绝不能影响主流程

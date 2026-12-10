@@ -668,9 +668,6 @@ class Workspace:
             ai_rel = rel
         elif top in WRITE_FORBIDDEN or top.startswith('.'):
             raise PermissionError(f"写入拒绝（{top}/ 是系统/输入目录）: {rel}")
-        elif len(parts) == 1 and parts[0].startswith('.'):
-            # 裸隐藏文件（如 .gitignore）视为显式根文件，仅 notes/ 下允许
-            raise PermissionError(f"写入拒绝（隐藏文件需写明目录，如 notes/{parts[0]}）: {rel}")
         else:
             # 裸文件名或其它相对路径 -> 视为产出物，路由到 outputs 会话子目录
             real_rel = f"outputs/{ctx.date}/{ctx.slug}/{rel}"

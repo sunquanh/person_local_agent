@@ -1,0 +1,45 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "packages": {
+    ".": {
+      "changelog-path": "CHANGELOG.md",
+      "changelog-sections": [
+        {
+          "section": "新功能",
+          "type": "feat"
+        },
+        {
+          "section": "修复",
+          "type": "fix"
+        },
+        {
+          "section": "性能",
+          "type": "perf"
+        },
+        {
+          "hidden": false,
+          "section": "重构",
+          "type": "refactor"
+        },
+        {
+          "hidden": true,
+          "section": "文档",
+          "type": "docs"
+        },
+        {
+          "hidden": true,
+          "section": "测试",
+          "type": "test"
+        },
+        {
+          "hidden": true,
+          "section": "杂务",
+          "type": "chore"
+        }
+      ],
+      "include-component-in-tag": false,
+      "package-name": "person_local_agent",
+      "release-type": "simple"
+    }
+  }
+}

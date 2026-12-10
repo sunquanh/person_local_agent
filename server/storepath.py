@@ -37,9 +37,11 @@ def _defaults():
             "chat_timeout_s": 600,
             "llm_timeout_s": 300,
         },
-        "memory": {"extract": True},
+        "memory": {"extract": True, "semantic_recall": False},
         "rag": {"enabled": True, "top_k": 4},
-        "prompt": {"role": "", "rules": []},
+        "prompt": {"role": "", "rules": [], "strong_model_mode": False},
+        "security": {"honeytoken": True},
+        "logging": {"level": "INFO", "console_level": "WARNING"},
     }
 
 

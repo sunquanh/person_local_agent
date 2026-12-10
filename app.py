@@ -131,7 +131,8 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError('配置顶层必须是对象')
     sections = {'model': dict, 'workspace': dict, 'server': dict,
                 'limits': dict, 'rag': dict, 'memory': dict,
-                'prompt': dict, 'mcp': dict, 'security': dict}
+                'prompt': dict, 'mcp': dict, 'security': dict,
+                'logging': dict}
     for name, typ in sections.items():
         if name in cfg and not isinstance(cfg[name], typ):
             raise ValueError(f'配置 {name} 必须是对象，收到 {cfg[name]!r}')
@@ -176,6 +177,20 @@ def validate_config(cfg: dict) -> dict:
             lim[k] = _coerce_number(lim[k], f'limits.{k}')
             if lim[k] < 0:
                 raise ValueError(f'配置 limits.{k} 不能为负')
+    sec = cfg.get('security') or {}
+    if 'honeytoken' in sec and not isinstance(sec['honeytoken'], bool):
+        raise ValueError('配置 security.honeytoken 必须是布尔值')
+    prm = cfg.get('prompt') or {}
+    if 'strong_model_mode' in prm and not isinstance(prm['strong_model_mode'], bool):
+        raise ValueError('配置 prompt.strong_model_mode 必须是布尔值')
+    mem = cfg.get('memory') or {}
+    if 'semantic_recall' in mem and not isinstance(mem['semantic_recall'], bool):
+        raise ValueError('配置 memory.semantic_recall 必须是布尔值')
+    lgc = cfg.get('logging') or {}
+    for k in ('level', 'console_level'):
+        if k in lgc and str(lgc[k]).strip().upper() not in (
+                'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
+            raise ValueError(f'配置 logging.{k} 必须是 DEBUG/INFO/WARNING/ERROR/CRITICAL')
     rag = cfg.get('rag') or {}
     if 'enabled' in rag and not isinstance(rag['enabled'], bool):
         raise ValueError('配置 rag.enabled 必须是布尔值')

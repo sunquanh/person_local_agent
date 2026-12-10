@@ -29,7 +29,7 @@ log = logsetup.get('tools')
 _DANGEROUS = [
     r'\brm\s+-rf\b', r'\brm\s+-r\b', r'\brmdir\s+/s', r'\brd\s+/s',
     r'\bdel\s+/[fq]', r'\bformat\b', r'\bdiskpart\b', r'\bshutdown\b',
-    r'\bmkfs', r'\bdd\s+if=', r':\s*rmdir\s+/s', r'\bgit\s+push\b',
+    r'\bmkfs', r'\bdd\s+if=', r'\bgit\s+push\b',
     r'\bgit\s+reset\s+--hard\b', r'\bgit\s+clean\s+-f', r'\bdrop\s+database\b',
     r'\btruncate\s+table\b', r'\bDROP\s+TABLE\b',
     # PowerShell / 计划任务 / 注册表 等同样具有破坏力的写法
@@ -196,10 +196,6 @@ class ToolResult:
                 "ok": self.ok, "code": self.code}
 
 
-def _safe_name(name: str) -> str:
-    return re.sub(r'[^A-Za-z0-9_]', '_', name)
-
-
 class Tool:
     def __init__(self, name, description, parameters, fn):
         self.name = name
@@ -246,7 +242,8 @@ def detect_optional_deps() -> dict:
 class ToolRegistry:
     def __init__(self, ws, memory, confirm_callback=None, allow_code_exec=True,
                  llm=None, hooks=None, allow_delegate=True, vision=False,
-                 profile='suggest', auto_approve=None, session_allow=None):
+                 profile='suggest', auto_approve=None, session_allow=None,
+                 honeytoken=False, strong_model=False):
         self.ws = ws
         self.memory = memory
         self.confirm_callback = confirm_callback  # (cmd)->bool 危险命令/写入确认
@@ -261,6 +258,8 @@ class ToolRegistry:
         self.vision = vision                      # 模型是否支持图片输入
         self._llm = llm                           # 供 delegate_task 创建子Agent 用
         self._hooks = hooks                       # Agent 实例（todo/ask_user 回调用）
+        self.honeytoken = bool(honeytoken)        # 越界哨兵开关（core 检测，delegate 透传）
+        self.strong_model = bool(strong_model)    # 强模型模式：工具说明收敛
         self.tools = {}
         self._register_all()
 
@@ -299,7 +298,8 @@ class ToolRegistry:
         norm = re.sub(r'\s+', ' ', c)
         if norm in self.session_allow:           # 本次运行已记住的完整命令
             return True
-        head = re.split(r'&&|\|\||;', c, maxsplit=1)[0].strip().lower()
+        # 元字符已在上方拒绝，这里整条命令就是单段，直接比前缀即可
+        head = norm.lower()
         return any(head == p or head.startswith(p + ' ') for p in _READONLY_CMDS)
 
     def _stop_now(self) -> bool:
@@ -327,12 +327,20 @@ class ToolRegistry:
         self.tools[name] = Tool(name, desc, params, fn)
 
     def schemas(self):
-        return [t.schema() for t in self.tools.values()]
+        if not self.strong_model:
+            return [t.schema() for t in self.tools.values()]
+        # 强模型模式：工具说明只留首句（参数 schema 不动，模型自己会推断用法）
+        out = []
+        for t in self.tools.values():
+            sch = t.schema()
+            desc = sch['function']['description'] or ''
+            sch['function']['description'] = desc.split('。')[0].strip()[:60]
+            out.append(sch)
+        return out
 
     def get(self, name):
         return self.tools.get(name)
 
-    # ── 工具定义 ──────────────────────────────────────────────────
     # ── 工具定义 ──────────────────────────────────────────────────
     def _register_all(self):
         """按工具分组注册；各分组见 _register_*_tools，MCP 工具另见 _register_mcp。"""
@@ -1206,6 +1214,8 @@ class ToolRegistry:
                     profile=self.profile, auto_approve=self.auto_approve,
                     session_allow=self.session_allow,
                     role_text="你是一个子任务执行器，专注于完成委托的具体任务。",
+                    honeytoken=self.honeytoken,  # 哨兵/强模型模式与父级一致
+                    strong_model=self.strong_model,
                     allow_delegate=False,        # 子 Agent 不能再委托（防无限递归）
                     ctx=self.ws._ctx,            # 继承同一会话上下文（产物路径一致）
                 )
@@ -1224,6 +1234,11 @@ class ToolRegistry:
                                  max_turns=8)
                 resp = result.get('response', '') or ''
                 arts = result.get('artifacts', [])
+                if result.get('honeytoken'):
+                    # 子 Agent 触发哨兵：带 code 回父级，父轮整轮中止，
+                    # 不能把警告当正常子任务结果继续跑
+                    return ToolResult(f"子任务结果:\n{resp}", ok=False,
+                                      code='honeytoken')
                 return ToolResult(f"子任务结果:\n{resp}", artifacts=arts)
             except Exception as e:
                 return ToolResult(f"❌ 子任务执行失败: {e}")

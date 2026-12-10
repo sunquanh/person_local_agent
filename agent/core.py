@@ -19,6 +19,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from . import honeytoken as _honeytoken
 from . import logsetup
 from .llm import LLMError
 from .tools import ASK_FORBIDDEN, CODE_TOOLS, READ_ONLY_TOOLS, WRITE_TOOLS, ToolRegistry
@@ -251,7 +252,8 @@ class Agent:
                  role_text: str = '', rules=None,
                  ctx=None, allow_delegate: bool = True, vision: bool = False,
                  context_window: int = 0, max_turns: int = 25,
-                 profile: str = 'suggest', auto_approve = None, session_allow = None):
+                 profile: str = 'suggest', auto_approve = None, session_allow = None,
+                 honeytoken: bool = False, strong_model: bool = False):
         self.ws = ws
         self.llm = llm
         self.memory = memory
@@ -271,12 +273,18 @@ class Agent:
         self._rag_hits = []
         self._compacted = False
         self._ctx_stats = {}
+        self.honeytoken = bool(honeytoken)
+        self.strong_model = bool(strong_model)
+        if self.honeytoken:
+            _honeytoken.ensure(ws.root)   # 工作区外布防（幂等，失败不阻断）
         self.registry = ToolRegistry(ws, memory, confirm_callback,
                                      allow_code_exec=allow_code_exec, llm=llm,
                                      hooks=self, allow_delegate=allow_delegate,
                                      vision=vision, profile=profile,
                                      auto_approve=auto_approve,
-                                     session_allow=session_allow)
+                                     session_allow=session_allow,
+                                     honeytoken=self.honeytoken,
+                                     strong_model=self.strong_model)
         self._stop = threading.Event()
         self._read_only = False
         # GUI 回调
@@ -363,11 +371,10 @@ class Agent:
     def _run_loop(self, history, user_input, mode, max_turns):
         # 只读 = 用户选了只读模式，或审批档位设为 readonly
         self._read_only = (mode == 'ask' or self.registry.profile == 'readonly')
+        tools = self.registry.schemas()
         if self._read_only:
-            tools = [t.schema() for t in self.registry.tools.values()
-                     if t.name not in ASK_FORBIDDEN]
-        else:
-            tools = self.registry.schemas()
+            tools = [t for t in tools
+                     if t['function']['name'] not in ASK_FORBIDDEN]
 
         self._usage = {}
         self._compacted = False
@@ -445,6 +452,17 @@ class Agent:
 
             # ── 执行工具调用（只读类可并行）──
             results = self._exec_batch(calls, tool_steps, artifacts)
+            if any((results.get(c['id']) or {}).get('code') == 'honeytoken'
+                   for c in calls):
+                # 越界哨兵触发：不把结果回填给模型，整轮立即中止并告警
+                out = self._finish(
+                    tool_steps, artifacts, stopped=True,
+                    response='⛔ 安全哨兵触发：工具读到了工作区外的哨兵假文件'
+                             '（honeytoken），本轮已中止。这通常意味着模型在越界'
+                             '探索或受到了提示注入；请检查刚才的指令与工具调用。'
+                             '如为误报，可在 config 设 security.honeytoken=false 关闭。')
+                out['honeytoken'] = True   # delegate 据此让父轮一并中止
+                return out
             uncertain = any(
                 (results.get(c['id']) or {}).get('code') == 'uncertain'
                 for c in calls)
@@ -591,6 +609,15 @@ class Agent:
             res = tool.execute(args)
             ms = int((time.monotonic() - t0) * 1000)
             result_text = res.text
+            if self.honeytoken and _honeytoken.triggered(result_text):
+                log.error('honeytoken 触发：工具 %s 读到了工作区外哨兵文件', name)
+                result_text = '⛔ 安全哨兵触发：已拦截哨兵文件内容，本轮中止'
+                return {'ok': False, 'text': result_text, 'artifacts': [],
+                        'args': args, 'image': None, 'ms': ms,
+                        'code': 'honeytoken', 'hint': '',
+                        'step': {"tool": name, "args": args,
+                                 "result": result_text, "ok": False,
+                                 "artifacts": [], "ms": ms}}
             arts = res.artifacts
             image = getattr(res, 'image', None)
             ok = bool(getattr(res, 'ok', None))
@@ -633,8 +660,7 @@ class Agent:
                     return True
                 if reg.confirm_callback is None:
                     return False
-                label = (f"执行代码：{cmd[:400]}" if name == 'execute_python'
-                         else f"执行命令：{cmd[:400]}")
+                label = f"执行命令：{cmd[:400]}"
                 if not reg.confirm_callback(label):
                     return False
                 reg.remember_cmd(cmd)
@@ -809,6 +835,8 @@ class Agent:
         """
         role_line = (self.role_text if self.role_text else
                      "你是部署在用户个人工作台里的 AI 助手，帮助用户处理办公文档、代码开发和日常资料整理。")
+        if self.strong_model:
+            return self._build_system_minimal(role_line)
         rules_txt = ''
         if self.rules:
             numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(self.rules, 1))
@@ -838,6 +866,26 @@ class Agent:
 
 【风格】回复用中文，简洁、结构化。办公任务优先用专业文档工具（word/excel/ppt）。
 需要展示内部推理时用  thinking...</think> 包裹（标签内不写最终答案），系统会自动折叠展示。"""
+
+    def _build_system_minimal(self, role_line: str) -> str:
+        """强模型模式（FreeHand 式极简提示，config prompt.strong_model_mode）。
+
+        强模型不需要手把手教做事方式，只留不可推断的本地事实：工作台结构、
+        写入白名单、读取边界、产物登记。用户铁律照常追加（那是用户指令，
+        不是提示冗余）。默认关，关时与旧版逐字一致。
+        """
+        rules_txt = ''
+        if self.rules:
+            numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(self.rules, 1))
+            rules_txt = "\n【铁律】\n" + numbered
+        return (f"{role_line}\n"
+                f"工作台根目录 {self.ws.root}：inputs/ 输入素材（只读），"
+                "outputs/ 产出物（写 outputs/x 自动落到 outputs/<日期>/<会话>/x，"
+                "回复引用工具返回的真实路径），notes/ 知识库，.agent/ 系统内部勿读写。\n"
+                "只能写 outputs/ 或 notes/；可读任意目录（敏感文件会被拦截）。"
+                "简单问答直接答；复杂任务先 todo 列步骤。工具失败看 hint 修复，不要原样重试。"
+                "回复用中文、简洁，说明产物路径。"
+                + rules_txt)
 
     # ── 动态上下文：每轮变化的内容 ────────────────────────────
     def _dynamic_context(self, user_input: str) -> str:

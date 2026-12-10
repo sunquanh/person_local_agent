@@ -63,7 +63,10 @@ def _asks_about_memory(text: str) -> bool:
 
 
 class Memory:
-    def __init__(self, db_path: str, gate=None):
+    def __init__(self, db_path: str, gate=None, semantic: bool = False):
+        # 语义补充召回（TF-IDF 原型，config memory.semantic_recall，默认关）：
+        # 只在关键词召回不足时补充，不改变关键词命中的排序与结果集前缀。
+        self.semantic = bool(semantic)
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.db = db_path
         # 模型槽位（可选）：记忆提取让位于交互对话，不再与前台抢卡
@@ -317,9 +320,13 @@ class Memory:
         # 同分同重要度时最新优先（单键无法对字符串时间取负）。
         scored.sort(key=lambda x: x[1]['updated_at'], reverse=True)
         scored.sort(key=lambda x: (-x[0], -x[1]['important']))
+        picked = [r for _s, r in scored[:limit]]
+        if self.semantic and len(picked) < limit:
+            picked += self._semantic_supplement(query, picked, cols,
+                                                limit - len(picked))
         out = []
         ids = []
-        for s, r in scored[:limit]:
+        for r in picked:
             out.append(self._row_with_tags(r))
             ids.append(r['id'])
         if ids:
@@ -327,6 +334,30 @@ class Memory:
                 c.executemany("UPDATE facts SET access_count=access_count+1 WHERE id=?",
                               [(i,) for i in ids])
         return out
+
+    def _semantic_supplement(self, query, picked, cols, need: int) -> list:
+        """TF-IDF 语义补充：对全部事实排序，跳过已选中的，取前 need 条。
+
+        失败（表为空/异常）返回空，不影响关键词召回主路径。
+        """
+        try:
+            from agent import semantic as _sem
+            with _LOCK, self._conn() as c:
+                rows = c.execute(f"SELECT {cols} FROM facts").fetchall()
+            seen = {r['id'] for r in picked}
+            ranked = _sem.rank(query, [r['content'] for r in rows],
+                               limit=len(rows))
+            out = []
+            for idx, _score in ranked:
+                if rows[idx]['id'] in seen:
+                    continue
+                out.append(rows[idx])
+                if len(out) >= need:
+                    break
+            return out
+        except Exception as e:
+            log.warning('语义补充召回失败（已忽略）: %s', e)
+            return []
 
     def all_facts(self, limit: int = 200) -> list:
         with _LOCK, self._conn() as c:
