@@ -506,7 +506,7 @@ class BatchRunner:
                 try:
                     r = agent.run([], prompt, mode='craft')
                 finally:
-                    self.app.gate.release()
+                    self.app.gate.release('batch')
         finally:
             with self._lock:
                 self._cur_agent = None

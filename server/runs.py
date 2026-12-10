@@ -27,6 +27,7 @@ class ModelGate:
         self.slots = max(1, int(slots or 1))
         self._cond = threading.Condition()
         self._active = 0
+        self._holders = []      # 当前占槽的 kind 列表（耗时定位用）
         self._waiters = []      # [(priority, seq, token)]
         self._seq = 0
         self._acquired_total = 0
@@ -45,6 +46,7 @@ class ModelGate:
                     if self._active < self.slots and head[2] is token:
                         self._waiters.pop(0)
                         self._active += 1
+                        self._holders.append(kind)
                         self._acquired_total += 1
                         return True
                     if stop is not None:
@@ -63,14 +65,23 @@ class ModelGate:
                         self._waiters.pop(i)
                         break
 
-    def release(self):
+    def release(self, kind: str = None):
         with self._cond:
             self._active = max(0, self._active - 1)
+            if kind in self._holders:
+                self._holders.remove(kind)
+            elif self._holders:
+                self._holders.pop(0)
             self._cond.notify_all()
+
+    def holders(self) -> list:
+        with self._cond:
+            return list(self._holders)
 
     def stats(self) -> dict:
         with self._cond:
             return {'slots': self.slots, 'active': self._active,
+                    'holders': list(self._holders),
                     'waiting': len(self._waiters),
                     'acquired_total': self._acquired_total}
 

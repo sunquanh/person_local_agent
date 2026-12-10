@@ -74,6 +74,10 @@ class Memory:
         # 提取中标记：离线单卡/单槽模型下，一次提取会占着推理槽，
         # 上一次没跑完就不要再排新的（否则前后台抢同一个槽，用户侧明显变慢）
         self._extracting = threading.Event()
+        # 上次提取时各会话的消息条数：新增不足 6 条不重复提取。
+        # 旧版每轮结束都提取一次、占模型槽跑一整次推理，用户紧接着
+        # 发下一句就要在槽位队列里等它跑完（发「你好」等 30 秒的主嫌）。
+        self._last_extract_at = {}
         self._init_schema()
 
     def extracting(self) -> bool:
@@ -436,12 +440,30 @@ class Memory:
         return "\n\n".join(parts)
 
     # ── 会话摘要提取（后台线程，LLM 不可用则跳过）──────────────────
-    def extract_summary(self, llm, session_id: str, title: str, history: list, max_len: int = 6000):
-        """用 LLM 从会话历史提取摘要 + 关键事实 + 偏好，异步落库。"""
+    def extract_summary(self, llm, session_id: str, title: str, history: list,
+                        max_len: int = 6000, delay_s: float = 0):
+        """用 LLM 从会话历史提取摘要 + 关键事实 + 偏好，异步落库。
+
+        delay_s：先等用户空闲这么久再抢槽（config memory.idle_s，
+        此前只在 config.example 里定义、从未接线）。等待期间用户发
+        新消息，前台先拿槽，提取随后拿不到槽就放弃本轮，不挡人。
+        """
+        n_msgs = len(history or [])
+        last = self._last_extract_at.get(session_id)
+        if last is not None and n_msgs - last < 6:
+            log.debug('记忆提取跳过（会话 %s 新增 %d 条 < 6）',
+                      session_id, n_msgs - last)
+            return False
+        self._last_extract_at[session_id] = n_msgs
+        history = list(history or [])   # 副本：延迟期间新消息不混入本批
 
         def _work():
             self._extracting.set()
+            _t0 = time.monotonic()
+            _done = {'ok': False}
             try:
+                if delay_s and delay_s > 0:
+                    time.sleep(float(delay_s))
                 text = ""
                 for m in history[-40:]:
                     role = m.get('role')
@@ -458,16 +480,23 @@ class Memory:
                     "## 偏好\n每行一条，列出用户的明确偏好（格式/风格/习惯）。没有则写\"无\"。\n\n"
                     f"对话：\n{text}"
                 )
+                _t_gate = time.monotonic()
                 if self._gate is not None and not self._gate.acquire('memory', timeout=15):
+                    log.info('记忆提取放弃（会话 %s 等模型槽 %.1fs 未拿到，'
+                             '前台优先）', session_id,
+                             time.monotonic() - _t_gate)
                     return   # 前台/批量正忙：本轮不提，下轮再说
+                log.info('记忆提取开始（会话 %s，等槽 %.1fs）',
+                         session_id, time.monotonic() - _t_gate)
                 try:
                     r = llm.chat([{"role": "user", "content": prompt}], temperature=0.3)
                 finally:
                     if self._gate is not None:
-                        self._gate.release()
+                        self._gate.release('memory')
                 out = (r.get('content') or '').strip()
                 if not out:
                     return
+                _done['ok'] = True   # 拿到有效输出才算提取成功
                 summary, facts, prefs = self._parse_extract(out)
                 if summary:
                     self.save_summary(session_id, title, summary)
@@ -481,9 +510,20 @@ class Memory:
                 # 记忆提取失败不影响主流程，但要留日志（原先静默吞错）
                 log.warning('记忆提取失败（会话 %s）: %s', session_id, e)
             finally:
+                if not _done['ok'] and \
+                        self._last_extract_at.get(session_id) == n_msgs:
+                    # 放弃/失败/空输出：回滚水位，下一轮可重试这批内容，
+                    # 不被频率门挡满 6 条（复审 B1）
+                    if last is None:
+                        self._last_extract_at.pop(session_id, None)
+                    else:
+                        self._last_extract_at[session_id] = last
+                log.info('记忆提取结束（会话 %s，本次共 %.1fs）',
+                         session_id, time.monotonic() - _t0)
                 self._extracting.clear()
 
         threading.Thread(target=_work, daemon=True).start()
+        return True
 
     @staticmethod
     def _parse_extract(text: str):

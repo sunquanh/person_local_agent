@@ -62,7 +62,8 @@ class ThinkSplitter:
     - 标签被流式切片拆到多个 chunk -> 跨 chunk 缓冲后统一匹配，不误判不漏判
     - 只有 <think> 没有 </think>（Qwen3 常漏闭合）-> 在思考块内找"思考→正文"转折
       （另起一段且像答案开头），找到则后面归正文、前面归思考；找不到则全部归思考
-    - 思考内容在块解析完成后一次性推送（思考块默认折叠，无需逐字打字机）
+    - 思考内容增量推送（留尾部窗口防标签/转折误判），前端折叠块字数
+      持续增长，用户能看出模型还在思考、不是卡死
     """
 
     MAX_THINK_BUF = 16 * 1024
@@ -109,10 +110,13 @@ class ThinkSplitter:
                         self.buf = rest.lstrip('\r\n \t')
                         self.in_think = False
                         continue
-                # 未闭合且未找到转折：整块缓冲（限量防内存无限），等后续分片补齐
-                if len(self.buf) > self.MAX_THINK_BUF:
-                    self.on_reason(self.buf[:-self.MAX_THINK_BUF])
-                    self.buf = self.buf[-self.MAX_THINK_BUF:]
+                # 未闭合且未找到转折：增量推送已确认的思考部分，只留尾部
+                # 600 字等闭合标签/转折标记（两者都远短于 600）。
+                # 旧版整块缓冲到 </think> 才一次发出：长思考期间前端
+                # 一帧都收不到，表现为回复输出中途卡住很久然后刷一屏。
+                if len(self.buf) > 1200:
+                    self.on_reason(self.buf[:-600])
+                    self.buf = self.buf[-600:]
                 return
             else:
                 m = _THINK_START_RE.search(self.buf)

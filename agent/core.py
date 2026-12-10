@@ -273,6 +273,7 @@ class Agent:
         self._rag_hits = []
         self._compacted = False
         self._ctx_stats = {}
+        self._timing = {}      # 本轮耗时打点（秒），_run_loop 收尾打一行汇总
         self.honeytoken = bool(honeytoken)
         self.strong_model = bool(strong_model)
         if self.honeytoken:
@@ -369,6 +370,49 @@ class Agent:
         return result
 
     def _run_loop(self, history, user_input, mode, max_turns):
+        # 耗时打点外壳：无论正常结束/停止/抛错，收尾都打一行汇总，
+        # 用户整行贴回即可定位慢在哪段（组装/首字/生成/工具）。
+        self._timing = {'t0': time.monotonic(), 'gen': 0.0, 'tool': 0.0,
+                        'calls': 0, 'ttft': None, 'ctx': {},
+                        'call_ttfts': [], 'tool_rounds': 0,
+                        'max_gap': 0.0, 'last_evt': None}
+        try:
+            return self._run_loop_inner(history, user_input, mode, max_turns)
+        finally:
+            self._log_timing()
+
+    def _log_timing(self):
+        # 打点永不打死主流程：自身抛错也不能盖掉原返回值/异常
+        try:
+            self._log_timing_inner()
+        except Exception:
+            pass
+
+    def _log_timing_inner(self):
+        t = self._timing or {}
+        if not t.get('t0'):
+            return
+        ctx = t.get('ctx') or {}
+        ttft = t.get('ttft')
+        log.info(
+            '本轮耗时%s model=%s 总=%.2fs 组装=%.3fs(项目指令=%.3f RAG=%.3f '
+            '记忆=%.3f 历史=%.3f) 首字=%s 生成=%.2fs 工具=%.2fs '
+            '模型调用=%d次 各段首字=%s 最大停顿=%.1fs 工具往返=%d轮 '
+            '上下文=%d字符/%d条',
+            '(子Agent)' if self._is_sub_agent else '',
+            getattr(self.llm, 'model', '?'),
+            time.monotonic() - t['t0'],
+            t.get('assemble', 0.0), ctx.get('project', 0.0),
+            ctx.get('rag', 0.0), ctx.get('memory', 0.0),
+            t.get('history', 0.0),
+            ('%.2fs' % ttft) if ttft is not None else '无',
+            t.get('gen', 0.0), t.get('tool', 0.0), t.get('calls', 0),
+            '/'.join('%.1f' % x for x in t.get('call_ttfts') or []) or '无',
+            t.get('max_gap', 0.0), t.get('tool_rounds', 0),
+            t.get('ctx_chars', 0), t.get('ctx_msgs', 0))
+
+    def _run_loop_inner(self, history, user_input, mode, max_turns):
+        _t_asm = time.monotonic()
         # 只读 = 用户选了只读模式，或审批档位设为 readonly
         self._read_only = (mode == 'ask' or self.registry.profile == 'readonly')
         tools = self.registry.schemas()
@@ -382,15 +426,24 @@ class Agent:
         self._ctx_stats = {}
         system = self._build_system()
         ctx_txt = self._dynamic_context(_as_text(user_input))
+        _t_hist = time.monotonic()
         history = self._compress_history(
             history, reserve=estimate_tokens(system) + estimate_tokens(ctx_txt) + 1500)
         messages = [{"role": "system", "content": system}]
         messages += self._history_messages(history)
+        self._timing['history'] = time.monotonic() - _t_hist
         if ctx_txt:
             # 独立一条，放在历史之后、用户消息之前：静态前缀不动，KV cache 可复用
             messages.append({"role": "user", "content": _CONTEXT_PREFIX + ctx_txt})
         messages.append({"role": "user", "content": user_input})
         self._refresh_context(messages)
+        self._timing['assemble'] = time.monotonic() - _t_asm
+        self._timing['ctx_msgs'] = len(messages)
+        self._timing['ctx_chars'] = sum(
+            len(m.get('content') or '') if isinstance(m.get('content'), str)
+            else len(json.dumps(m.get('content'), ensure_ascii=False,
+                                    default=str))
+            for m in messages)
 
         tool_steps = []
         artifacts = []
@@ -406,13 +459,38 @@ class Agent:
             # 思考内容实时推送
             reasoning_buf = []
 
+            def _note_evt():
+                now = time.monotonic()
+                last = self._timing.get('last_evt')
+                if last is not None:
+                    self._timing['max_gap'] = max(
+                        self._timing.get('max_gap', 0.0), now - last)
+                self._timing['last_evt'] = now
+
             def _on_reason(t):
+                _note_evt()
                 reasoning_buf.append(t)
                 if self.on_think:
                     self.on_think(t)
 
+            _t_call = time.monotonic()
+            _first = {'done': False}
+
+            def _on_delta(t):
+                if not t:
+                    return   # splitter finish 的空帧不算首字（复审建议）
+                _note_evt()
+                if not _first['done']:
+                    _first['done'] = True
+                    _seg = time.monotonic() - _t_call
+                    self._timing.setdefault('call_ttfts', []).append(_seg)
+                    if self._timing.get('ttft') is None:
+                        self._timing['ttft'] = _seg
+                if self.on_delta:
+                    self.on_delta(t)
+
             try:
-                r = self.llm.chat(messages, tools=tools, on_delta=self.on_delta,
+                r = self.llm.chat(messages, tools=tools, on_delta=_on_delta,
                                   on_reason=_on_reason)
             except LLMError:
                 # 用户点停止时 abort() 让在途请求抛“请求被中止”：
@@ -421,6 +499,10 @@ class Agent:
                     return self._finish(tool_steps, artifacts, stopped=True,
                                         stop_uncertain=bool(artifacts))
                 raise
+            finally:
+                self._timing['gen'] = self._timing.get('gen', 0.0) + \
+                    (time.monotonic() - _t_call)
+                self._timing['calls'] = self._timing.get('calls', 0) + 1
 
             if r.get('usage'):
                 self._usage = r['usage']
@@ -451,7 +533,14 @@ class Agent:
             })
 
             # ── 执行工具调用（只读类可并行）──
-            results = self._exec_batch(calls, tool_steps, artifacts)
+            self._timing['tool_rounds'] = \
+                self._timing.get('tool_rounds', 0) + 1
+            _t_tool = time.monotonic()
+            try:
+                results = self._exec_batch(calls, tool_steps, artifacts)
+            finally:
+                self._timing['tool'] = self._timing.get('tool', 0.0) + \
+                    (time.monotonic() - _t_tool)
             if any((results.get(c['id']) or {}).get('code') == 'honeytoken'
                    for c in calls):
                 # 越界哨兵触发：不把结果回填给模型，整轮立即中止并告警
@@ -895,11 +984,15 @@ class Agent:
         供前端在答案下方展示来源。
         """
         parts = []
+        _ctx_t = {}
         if self._read_only:
             parts.append("【当前模式】只读：只读、分析、回答问题；禁止写文件、执行命令、删除文件。")
+        _t = time.monotonic()
         project_txt = self._project_instructions()
+        _ctx_t['project'] = time.monotonic() - _t
         if project_txt:
             parts.append(project_txt)
+        _t = time.monotonic()
         if self.rag and user_input.strip():
             try:
                 hits = self.rag.search(user_input, self.rag_top_k)
@@ -913,7 +1006,12 @@ class Agent:
                                       for h in hits[:6]]
             except Exception as e:
                 log.warning('RAG 检索失败: %s', e)
+        _ctx_t['rag'] = time.monotonic() - _t
+        _t = time.monotonic()
         mem_ctx = self.memory.build_context(user_input)
+        _ctx_t['memory'] = time.monotonic() - _t
+        if getattr(self, '_timing', None) is not None:
+            self._timing['ctx'] = _ctx_t
         if mem_ctx:
             parts.append(mem_ctx)
         return "\n\n".join(parts)

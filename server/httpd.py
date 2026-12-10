@@ -713,8 +713,14 @@ class AgentServer:
             return False
         if self.memory.extracting() or self.batch.running():
             return False
-        self.memory.extract_summary(self.llm, sid, full.title, full.messages)
-        return True
+        # idle_s：等用户空闲这么久再提取，避免刚回完就占槽挡下一句
+        try:
+            idle_s = float((self.config.get('memory') or {}).get('idle_s', 15))
+        except (TypeError, ValueError):
+            idle_s = 15.0
+        return bool(self.memory.extract_summary(
+            self.llm, sid, full.title, full.messages,
+            delay_s=min(300.0, max(0.0, idle_s))))
 
     # ── 配置保存/热切换 ─────────────────────────────────────────
     def validate_settings_update(self, model: dict = None,
@@ -3309,9 +3315,16 @@ class Handler(BaseHTTPRequestHandler):
         held = False
         try:
             # 与批量作业共用模型槽：交互优先，拿不到槽就不跑第二遍。
+            _holders = app.gate.holders()
+            _t_gate = time.monotonic()
             held = app.gate.acquire(
                 'chat', timeout=app.chat_timeout_s,
                 stop=lambda: agent.stop_requested())
+            _gate_wait = time.monotonic() - _t_gate
+            if _gate_wait > 0.5:
+                log.info('模型槽等待 %.1fs（等待时占槽: %s）——'
+                         '后台记忆提取/批量作业占槽时前台会在此排队',
+                         _gate_wait, ','.join(_holders) or '无')
             if not held:
                 if agent.stop_requested():
                     result_box['r'] = {
@@ -3348,7 +3361,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if held:
                 try:
-                    app.gate.release()
+                    app.gate.release('chat')
                 except Exception:
                     pass
             release_busy()
@@ -3404,6 +3417,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
             send_lock = threading.Lock()
+            _last_run_save = {'t': 0.0}
 
             def send(kind, **data):
                 if kind not in TURN_EVENTS:
@@ -3412,7 +3426,15 @@ class Handler(BaseHTTPRequestHandler):
                 current = getattr(self, '_run', None)
                 if current is not None:
                     current.add(kind, **data)
-                    app.runs.save(current)
+                    # 落盘节流：旧版每个 delta 帧都整文件重写 run 记录
+                    # （最多 200 个事件的 JSON），生成越快写盘越密。
+                    # delta/think 每秒至多存一次，其余帧（tool/result/
+                    # error 等）立即存，断流续看最多丢 1 秒增量。
+                    _now = time.monotonic()
+                    if (kind not in ('delta', 'think')
+                            or _now - _last_run_save['t'] >= 1.0):
+                        _last_run_save['t'] = _now
+                        app.runs.save(current)
                 payload = json.dumps({"type": kind, **data}, ensure_ascii=False)
                 with send_lock:
                     try:

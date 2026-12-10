@@ -330,13 +330,23 @@ class Rag:
                             rows.append((rel, r[0]))
                 if not rows:
                     return []
-                df = dict(self.db.execute('SELECT token, n FROM df'))
-            if not df:                       # 旧库未建 df：兜底算一次并落表
+                # df 只查查询词：旧版每轮把整张 df 表（大工作区可达数万行）
+                # 全量读进内存，而打分只用得到查询词那几行。
+                _qs = sorted(set(q))
+                df = dict(self.db.execute(
+                    'SELECT token, n FROM df WHERE token IN (%s)'
+                    % ','.join('?' * len(_qs)), _qs))
+                _df_any = bool(df) or bool(self.db.execute(
+                    'SELECT 1 FROM df LIMIT 1').fetchone())
+            if not _df_any:                  # 旧库未建 df：兜底算一次并落表
                 with self._lock:
                     self._rebuild_df()
                     self.db.commit()
                     self._stats_cache = None  # df 表变了，tokens 计数失效
-                    df = dict(self.db.execute('SELECT token, n FROM df'))
+                    _qs = sorted(set(q))
+                    df = dict(self.db.execute(
+                        'SELECT token, n FROM df WHERE token IN (%s)'
+                        % ','.join('?' * len(_qs)), _qs))
             # n = 全库块数（语料规模），idf 才不会随候选数变小而失真
             scored = []
             for rel, text in rows:

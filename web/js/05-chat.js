@@ -161,9 +161,11 @@ function createThinkSplitter(addContent, addThink) {
             continue;
           }
         }
-        if (buf.length > MAX) {
-          addThink(buf.slice(0, -MAX));
-          buf = buf.slice(-MAX);
+        // 增量推送思考（与后端 ThinkSplitter 同口径）：整块缓冲会让
+        // 长思考期间前端零帧、像卡死；留尾部 600 字等闭合/转折
+        if (buf.length > 1200) {
+          addThink(buf.slice(0, -600));
+          buf = buf.slice(-600);
         }
         return;
       }
