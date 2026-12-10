@@ -64,12 +64,50 @@ def setup(root=None, level=logging.INFO, console_level=logging.WARNING):
                     p, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
                 fh.setFormatter(_FMT)
                 fh.setLevel(level)
+                fh._agent_file = True
                 lg.addHandler(fh)
                 _file_path = p
             except Exception as e:      # 日志不可用绝不能影响主流程
                 lg.warning('日志文件初始化失败: %s', e)
         _ready = True
         return lg
+
+
+def switch_file(root) -> None:
+    """工作区热切换：文件日志改落新工作区 .agent/logs/app.log。
+
+    旧 handler 先摘掉再关（顺序反了会丢切换瞬间那几行）；新文件打不开
+    时保留无文件日志状态并警告，绝不拖垮切换本身。未 setup 过则
+    直接按新 root 初始化。
+    """
+    global _file_path
+    if not _ready:
+        setup(root)
+        return
+    with _lock:
+        lg = logging.getLogger(ROOT_NAME)
+        old = [h for h in lg.handlers if getattr(h, '_agent_file', False)]
+        level = old[0].level if old else logging.INFO
+        for h in old:
+            lg.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        _file_path = None
+        try:
+            d = Path(root) / '.agent' / 'logs'
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / 'app.log'
+            fh = logging.handlers.RotatingFileHandler(
+                p, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
+            fh.setFormatter(_FMT)
+            fh.setLevel(level)
+            fh._agent_file = True
+            lg.addHandler(fh)
+            _file_path = p
+        except Exception as e:
+            lg.warning('日志文件切换失败（继续无文件日志）: %s', e)
 
 
 def get(name: str = ''):

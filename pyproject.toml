@@ -1,0 +1,43 @@
+# Briefcase 打包配置（Windows app，自带 Python 运行时）。
+# 与现有 PyInstaller 路径（local_agent.spec / release.yml）并存、互不影响：
+# 本文件只被 briefcase 读取，源码运行与 PyInstaller 都不看它。
+# ⚠ 配置未经 Windows 实测（开发机为 Linux），见 docs/briefcase-packaging.md。
+
+[tool.briefcase]
+project_name = "加菲猫的工作室"
+bundle = "com.jiafeimao"
+version = "1.0.0"
+url = "https://github.com/sunquanh/person_local_agent"
+# 仓库暂无 LICENSE 文件：先用内联文本占位，正式分发前补 LICENSE 并改回 file 形式
+license = { text = "Proprietary" }
+author = "孙华"
+
+[tool.briefcase.app.localagent]
+formal_name = "加菲猫的工作室"
+description = "面向离线内网环境的个人 AI 工作台"
+# 入口包 localagent（__main__ 转调 app.main）+ 既有源码原样带入；
+# web/ 是前端静态资源，server/httpd.py 按相对路径找它，必须同级。
+sources = [
+    "localagent",
+    "agent",
+    "server",
+    "web",
+    "app.py",
+    "start.py",
+    "encrypt_key.py",
+    "config.example.json",
+]
+# 五个办公依赖随包内置（与 local_agent.spec 的 hiddenimports 同清单）；
+# cryptography 不打包：加密凭证有标准库兜底路径，见 docs/credentials.md。
+requires = [
+    "python-docx",
+    "openpyxl",
+    "python-pptx",
+    "pypdf",
+    "Pillow",
+]
+
+[tool.briefcase.app.localagent.windows]
+# 本程序靠控制台横幅/报错与用户沟通（同 PyInstaller console=True 口径），
+# 不能做成无窗口 GUI app。console_app 需 briefcase >= 0.3.19（未实测）。
+console_app = true

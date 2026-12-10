@@ -42,6 +42,7 @@ def _defaults():
         "prompt": {"role": "", "rules": [], "strong_model_mode": False},
         "security": {"honeytoken": True},
         "logging": {"level": "INFO", "console_level": "WARNING"},
+        "credentials": {"file": ""},
     }
 
 

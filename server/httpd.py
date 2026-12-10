@@ -117,7 +117,7 @@ def _mcp_status() -> list:
 
 
 def _workspace_status(app) -> dict:
-    """当前运行的工作台目录 vs config 里保存的目录（不同就得重启）。"""
+    """当前运行的工作台目录 vs config 里保存的目录（热切换后应一致；不一致是旧版遗留的待重启路径）。"""
     running = str(app.ws.root)
     configured = str((app.config.get('workspace') or {}).get('root') or running)
     try:
@@ -127,6 +127,14 @@ def _workspace_status(app) -> dict:
         same = configured == running
     return {'root': running, 'configured': configured,
             'restart_required': not same}
+
+
+class WorkspaceSwitchError(ValueError):
+    """工作区热切换被拒绝/失败。status 供 HTTP 层映射（409=任务运行中）。"""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
 
 
 class ConfirmBox:
@@ -285,6 +293,26 @@ class AgentServer:
         self.config = config
         self.config_path = config_path
         self.program_dir = program_dir
+        # 办公依赖 vendor/（一键安装目标）优先于系统包，见 agent/deps.py
+        from agent import deps as _deps
+        self._deps_program_dir = program_dir or str(
+            Path(__file__).resolve().parent.parent)
+        _deps.ensure_vendor_path(self._deps_program_dir)
+        self._deps_installing = False
+        self._explicit_config_path = also_config_path
+        self._switching = False        # 工作区热切换进行中（写请求暂拒）
+        self._switch_lock = threading.Lock()
+        # 活动计数：chat/批量创建/依赖安装/凭证操作进行中时切换必须拒绝。
+        # 只看 _busy 有竞态窗口（chat 已进 _chat_begin、还没占 busy），
+        # 计数与 _switching 在同一把锁下双检，窗口才真正关上。
+        self._activity = 0
+        self._activity_lock = threading.Lock()
+        self._instance_lock_path = None  # serve() 回填
+        self._bind_host = None
+        self._bind_port = None
+        self._credential_values = {}   # 解锁后的明文，只在内存
+        self._credentials_unlocked = False
+        self._credentials_stale = False  # 解锁后又改了 key，加密文件已过期
         self._config_paths = []
         for _p in (config_path, also_config_path):
             if _p and _p not in self._config_paths:
@@ -382,6 +410,13 @@ class AgentServer:
         self._httpd = None          # serve() 里回填
 
         log.info('工作台启动: root=%s model=%s', self.ws.root, m.get('name'))
+        try:
+            from agent import credentials as _cred
+            if _cred.credentials_meta(self._credentials_path())['exists']:
+                log.info('检测到加密凭证文件，设置页输口令解锁后生效')
+                print('🔐 检测到加密凭证文件：打开设置页「安全与数据」输口令解锁')
+        except Exception:
+            pass
 
     # ── 模型/密钥 ────────────────────────────────────────────────
     @staticmethod
@@ -429,18 +464,25 @@ class AgentServer:
             out[k] = s
         return out
 
-    @classmethod
-    def _servers_for_runtime(cls, servers) -> list:
+    def _servers_for_runtime(self, servers) -> list:
         """交给 manager.configure 的 server 列表：env 已解密的新副本。
 
         config 里存的是 ENC: 形态，manager 拿到密文会原样传给子进程当密钥，
-        所以 4 处 configure 调用点都要先过这一层；config 本身不动。
+        所以各 configure 调用点都要先过这一层；config 本身不动。
+        已解锁的跨机凭证（mcp.<名>.env.<KEY>）覆盖 config 里的同名项：
+        迁移后 config 里那项已被移除，运行时靠内存里的凭证值供给。
         """
         out = []
         for s in (servers or []):
             d = dict(s or {})
-            if d.get('env'):
-                d['env'] = cls._decrypt_mcp_env(d['env'])
+            env = self._decrypt_mcp_env(d.get('env') or {})
+            prefix = 'mcp.%s.env.' % str(d.get('name') or '')
+            for k, v in (getattr(self, '_credential_values', None)
+                         or {}).items():
+                if k.startswith(prefix):
+                    env[k[len(prefix):]] = v
+            if env:
+                d['env'] = env
             out.append(d)
         return out
 
@@ -675,6 +717,83 @@ class AgentServer:
         return True
 
     # ── 配置保存/热切换 ─────────────────────────────────────────
+    def validate_settings_update(self, model: dict = None,
+                                 limits: dict = None, rag: dict = None,
+                                 security: dict = None,
+                                 prompt: dict = None,
+                                 memory: dict = None, mcp=None):
+        """只校验本次提交的设置字段（不落盘、不改运行时状态）。
+
+        设置保存与工作区热切换同单时必须先过这一关：校验不过直接
+        报错、绝不切换，否则接口报保存失败、前端不刷新，用户以为
+        还在旧工作区，实际已经切过去了。只验本次字段、不重验未
+        触碰的旧字段：旧 config 里若有历史遗留的坏值，不该把人
+        锁死在连切换/修复都做不了的状态（前端每次保存都全量提交，
+        坏字段在表单里改好后自然会被验到）。抛 ValueError。
+        """
+        for name, sec in (('model', model), ('limits', limits),
+                          ('rag', rag), ('security', security),
+                          ('prompt', prompt), ('memory', memory)):
+            if sec is not None and not isinstance(sec, dict):
+                raise ValueError(f'配置 {name} 必须是对象')
+        if mcp is not None and not isinstance(mcp, (list, tuple)):
+            raise ValueError('配置 mcp 必须是列表')
+        cand = {}
+        if model is not None:
+            if model.get('api_key') is not None and \
+                    not isinstance(model.get('api_key'), str):
+                raise ValueError('配置 model.api_key 必须是字符串')
+            cand['model'] = {k: v for k, v in model.items()
+                             if k != 'api_key'}
+        if limits is not None:
+            cand['limits'] = dict(limits)
+            # validate_config 不覆盖这两项，但 save/_make_llm 会对
+            # 它们做 float/int 转换，非数字必须在这里拦下。
+            if 'llm_timeout_s' in limits:
+                v = limits['llm_timeout_s']
+                if isinstance(v, bool):
+                    raise ValueError('配置 limits.llm_timeout_s 必须是数字')
+                try:
+                    num = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f'配置 limits.llm_timeout_s 必须是数字，收到 {v!r}')
+                if num < 0:
+                    raise ValueError('配置 limits.llm_timeout_s 不能为负')
+            if 'max_turns' in limits:
+                v = limits['max_turns']
+                if isinstance(v, bool):
+                    raise ValueError('配置 limits.max_turns 必须是数字')
+                try:
+                    num = int(v)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f'配置 limits.max_turns 必须是数字，收到 {v!r}')
+                if num < 0:
+                    raise ValueError('配置 limits.max_turns 不能为负')
+        if rag is not None:
+            cand['rag'] = dict(rag)
+        if security is not None:
+            sec = dict(security)
+            if 'session_allow' in sec and not isinstance(
+                    sec['session_allow'], (list, tuple)):
+                raise ValueError('配置 security.session_allow 必须是列表')
+            sec.pop('session_allow', None)
+            if 'auto_approve' in sec and not isinstance(
+                    sec['auto_approve'], dict):
+                raise ValueError('配置 security.auto_approve 必须是对象')
+            cand['security'] = sec
+        if prompt is not None:
+            rules = prompt.get('rules') or []
+            if not isinstance(rules, (list, tuple)):
+                raise ValueError('配置 prompt.rules 必须是列表')
+            cand['prompt'] = {'role': str(prompt.get('role') or ''),
+                              'rules': [str(r) for r in rules]}
+        if memory is not None and 'extract' in memory:
+            cand['memory'] = {'extract': bool(memory.get('extract', True))}
+        from app import validate_config
+        validate_config(cand)
+
     def save_config(self, model: dict = None, limits: dict = None, rag: dict = None,
                     security: dict = None, prompt: dict = None,
                     memory: dict = None):
@@ -684,6 +803,13 @@ class AgentServer:
         - 前端 api_key 留空 = **保持不变**（旧版会把空串写进去，直接抹掉用户 key）
         - 磁盘上 api_key 永远是 ENC: 密文，明文只存在 self._api_key_plain
         """
+        if getattr(self, '_switching', False):
+            raise ValueError('工作区切换中，请稍后再保存设置')
+        # 落盘前先校验本次字段：非法值绝不写进 config（写进去要到
+        # 下次启动 validate_config 才爆，报错离现场太远）。
+        self.validate_settings_update(model=model, limits=limits, rag=rag,
+                                      security=security, prompt=prompt,
+                                      memory=memory)
         _snap = self._snapshot_config_state()
         try:
             if model is not None:
@@ -707,6 +833,10 @@ class AgentServer:
                             raise ValueError('密钥加密失败（密钥文件不可写？），已拒绝保存，请检查后重试')
                         m['api_key'] = enc_key
                         self._api_key_plain = new_key
+                        if self._credentials_unlocked:
+                            # 加密文件里还是旧 key：标过期提醒重新迁移，
+                            # 不留口令在内存里自动改写加密文件
+                            self._credentials_stale = True
                 self.llm = self._make_llm()
                 log.info('模型配置已更新: %s @ %s（key=%s）',
                          m.get('name'), m.get('base_url'),
@@ -752,6 +882,371 @@ class AgentServer:
         except Exception:
             self._restore_config_state(_snap)
             raise
+
+    # ── 工作区热切换（免重启）────────────────────────────────────
+    def _begin_activity(self) -> bool:
+        with self._activity_lock:
+            if self._switching:
+                return False
+            self._activity += 1
+            return True
+
+    def _end_activity(self):
+        with self._activity_lock:
+            self._activity = max(0, self._activity - 1)
+
+    def _switch_blocker(self) -> str:
+        """有任务在跑就拒绝切换（简单可测，不做任务迁移）。
+
+        覆盖：交互对话（busy/排队/待确认）、批量作业（含排队待跑）、
+        后台记忆提取、运行登记里的 running、依赖安装。
+        """
+        if self._busy or self._queue or self._running is not None:
+            return '有对话任务正在运行，结束后再切换工作区'
+        if self._pending_confirm is not None:
+            return '有待确认的操作，处理完后再切换工作区'
+        if self.batch.active():
+            return '有批量作业正在运行或排队，结束后再切换工作区'
+        if self.memory.extracting():
+            return '后台记忆提取正在进行，稍后再切换工作区'
+        if self.runs.running():
+            return '有任务正在运行，结束后再切换工作区'
+        if getattr(self, '_deps_installing', False):
+            return '办公依赖安装中，结束后再切换工作区'
+        if getattr(self, '_activity', 0):
+            return '有任务正在运行，结束后再切换工作区'
+        return ''
+
+    def switch_workspace(self, new_root: str) -> dict:
+        """热切换工作区：记忆/会话/RAG/批量/文件根干净交接，旧区数据不动。
+
+        语义与重启一致：新工作区已有 .agent/config.json 就加载它
+        （模型/提示词/安全等随之切换；host/port/访问令牌/自动退出是
+        进程级设置，重启才变，切换结果里明说）；没有就把当前 config
+        写过去。任一步失败保持旧工作区不变并抛 WorkspaceSwitchError，
+        不静默降级。任务运行中直接拒绝（409）。
+        """
+        if not self._switch_lock.acquire(blocking=False):
+            raise WorkspaceSwitchError('工作区切换已在进行中', 409)
+        with self._activity_lock:
+            if self._activity:
+                self._switch_lock.release()
+                raise WorkspaceSwitchError(
+                    '有任务正在运行，结束后再切换工作区', 409)
+            self._switching = True
+        new_lock = None
+        try:
+            blocker = self._switch_blocker()
+            if blocker:
+                raise WorkspaceSwitchError(blocker, 409)
+            raw = str(new_root or '').strip()
+            if not raw:
+                raise WorkspaceSwitchError('工作台路径为空')
+            try:
+                cand_root = Path(raw).expanduser().resolve()
+            except Exception as e:
+                raise WorkspaceSwitchError(f'工作台路径无效: {raw}（{e}）')
+            if cand_root.is_file():
+                raise WorkspaceSwitchError(f'工作台路径是文件不是目录: {cand_root}')
+            old_root = Path(self.ws.root).resolve()
+            if os.path.normcase(str(cand_root)) == os.path.normcase(str(old_root)):
+                # 同目录：只把 config 里可能漂移的 root 同步回来
+                if str((self.config.get('workspace') or {}).get('root') or '') \
+                        != str(old_root):
+                    self.config.setdefault('workspace', {})['root'] = str(old_root)
+                    self._persist()
+                return {'root': str(old_root), 'switched': False}
+
+            # ── 准备阶段：新组件全建好、校验过，才动旧状态 ──
+            try:
+                new_ws = Workspace(str(cand_root),
+                                   max_upload_mb=self.max_upload_mb)
+                probe = cand_root / '.agent' / '.write_probe'
+                probe.write_text('ok', encoding='utf-8')
+                probe.unlink()
+            except (ValueError, PermissionError, OSError) as e:
+                raise WorkspaceSwitchError(f'工作台路径不可用: {e}')
+            new_live = str(cand_root / '.agent' / 'config.json')
+            if os.path.isfile(new_live):
+                try:
+                    with open(new_live, encoding='utf-8') as f:
+                        new_config = json.load(f)
+                    if not isinstance(new_config, dict):
+                        raise ValueError('配置不是对象')
+                    from app import validate_config
+                    new_config = validate_config(new_config)
+                except Exception as e:
+                    raise WorkspaceSwitchError(
+                        f'新工作区配置无法加载，已保持旧工作区: {e}')
+            else:
+                import copy as _copy
+                new_config = _copy.deepcopy(self.config)
+            new_config.setdefault('workspace', {})['root'] = str(cand_root)
+            # 明文 key 在内存里转 ENC（与 __init__ 同口径）；加密失败
+            # 直接拒绝切换，绝不把明文或空 key 写进新工作区 config。
+            m = new_config.get('model', {}) or {}
+            api_key_plain = self._decrypt_key(m.get('api_key') or '')
+            if m.get('api_key') and not str(m['api_key']).startswith('ENC:'):
+                try:
+                    from encrypt_key import encrypt_key
+                    m['api_key'] = 'ENC:' + encrypt_key(str(m['api_key']))
+                except Exception as e:
+                    raise WorkspaceSwitchError(
+                        f'新工作区 API Key 加密失败，已保持旧工作区: {e}')
+            try:
+                from agent.rag import Rag
+                new_rag = Rag(str(cand_root))
+                new_memory = Memory(
+                    str(cand_root / '.agent' / 'memory.db'),
+                    semantic=bool((new_config.get('memory', {}) or {})
+                                  .get('semantic_recall', False)))
+                new_sessions = SessionManager(str(cand_root / '.agent'))
+                from server.runs import RunRegistry
+                new_runs = RunRegistry(
+                    root=str(cand_root / '.agent' / 'runs'))
+            except Exception as e:
+                raise WorkspaceSwitchError(
+                    f'新工作区初始化失败，已保持旧工作区: '
+                    f'{type(e).__name__}: {e}')
+            # 实例锁：serve 模式下先拿新区的锁（另一实例占着就拒绝），
+            # 拿不到锁的降级口径与启动一致（_acquire 返回 None 继续）。
+            if self._instance_lock_path:
+                try:
+                    new_lock = _acquire_instance_lock(
+                        cand_root, self._bind_host or '127.0.0.1',
+                        self._bind_port or 8080)
+                except RuntimeError as e:
+                    new_rag.close()
+                    raise WorkspaceSwitchError(str(e), 409)
+
+            # ── 提交阶段：换引用；落盘失败整体换回 ──
+            old = {
+                'ws': self.ws, 'rag': self.rag, 'memory': self.memory,
+                'sessions': self.sessions, 'runs': self.runs,
+                'config': self.config, 'config_path': self.config_path,
+                'config_paths': list(self._config_paths),
+                'api_key_plain': self._api_key_plain, 'llm': self.llm,
+                'agent_role': self.agent_role,
+                'agent_rules': list(self.agent_rules),
+                'max_upload_mb': self.max_upload_mb,
+                'chat_timeout_s': self.chat_timeout_s,
+                'session_allow': list(self.session_allow),
+                'credential_values': dict(self._credential_values),
+                'credentials_unlocked': self._credentials_unlocked,
+                'lock': self._instance_lock_path,
+            }
+            try:
+                self.ws = new_ws
+                self.rag = new_rag
+                self.memory = new_memory
+                self.sessions = new_sessions
+                self.runs = new_runs
+                self.config = new_config
+                self.config_path = new_live
+                self._config_paths = [new_live] + (
+                    [self._explicit_config_path]
+                    if self._explicit_config_path
+                    and self._explicit_config_path != new_live else [])
+                self._api_key_plain = api_key_plain
+                self.llm = self._make_llm()
+                pr = new_config.get('prompt', {}) or {}
+                self.agent_role = str(pr.get('role') or '').strip()
+                self.agent_rules = [str(r).strip()
+                                    for r in (pr.get('rules') or [])
+                                    if str(r).strip()]
+                limits = new_config.get('limits', {}) or {}
+                self.max_upload_mb = float(limits.get('max_upload_mb', 50))
+                self.chat_timeout_s = float(limits.get('chat_timeout_s', 600))
+                self.ws.max_upload_mb = self.max_upload_mb
+                self.session_allow = list(
+                    (new_config.get('security', {}) or {})
+                    .get('session_allow') or [])
+                self.batch.rebind(cand_root)
+                logsetup.switch_file(cand_root)
+                self._jobs = []
+                self._current_sid = None
+                self._credential_values = {}
+                self._credentials_unlocked = False
+                self._credentials_stale = False
+                self._persist()
+                if self.program_dir:
+                    from server.storepath import write_pointer
+                    write_pointer(self.program_dir, str(cand_root))
+            except Exception as e:
+                # 回滚：引用、批量台账、日志文件全换回旧区
+                self.ws, self.rag = old['ws'], old['rag']
+                self.memory, self.sessions = old['memory'], old['sessions']
+                self.runs, self.config = old['runs'], old['config']
+                self.config_path = old['config_path']
+                self._config_paths = old['config_paths']
+                self._api_key_plain = old['api_key_plain']
+                self.llm = old['llm']
+                self.agent_role = old['agent_role']
+                self.agent_rules = old['agent_rules']
+                self.max_upload_mb = old['max_upload_mb']
+                self.chat_timeout_s = old['chat_timeout_s']
+                self.session_allow = old['session_allow']
+                self._credential_values = old['credential_values']
+                self._credentials_unlocked = old['credentials_unlocked']
+                try:
+                    self.batch.rebind(old_root)
+                except Exception:
+                    log.exception('切换回滚时批量台账恢复失败')
+                logsetup.switch_file(old_root)
+                new_rag.close()
+                if new_lock:
+                    _release_instance_lock(new_lock)
+                raise WorkspaceSwitchError(
+                    f'工作区切换失败，已保持旧工作区: '
+                    f'{type(e).__name__}: {e}')
+            # 成功：释放旧锁、起新区锁心跳、关旧 RAG 连接
+            if new_lock:
+                self._instance_lock_path = new_lock
+                threading.Thread(target=_lock_heartbeat_loop,
+                                 args=(new_lock,), daemon=True,
+                                 name='instance-lock-heartbeat').start()
+                if old['lock']:
+                    _release_instance_lock(old['lock'])
+            try:
+                old['rag'].close()
+            except Exception:
+                pass
+            # MCP 按新区配置重连（失败只记日志，与启动同口径）
+            try:
+                from agent.mcp import manager as _mcp
+                _mcp.configure(self._servers_for_runtime(
+                    (new_config.get('mcp') or {}).get('servers') or []))
+            except Exception as e:
+                log.warning('切换工作区后 MCP 初始化失败: %s', e)
+            log.info('工作区已热切换: %s -> %s', old_root, cand_root)
+            return {'root': str(cand_root), 'switched': True,
+                    'restart_notes': '监听地址/访问令牌/自动退出为进程级'
+                                     '设置，重启后按新工作区配置生效'}
+        finally:
+            self._switching = False
+            self._switch_lock.release()
+
+    # ── 跨机加密凭证（口令绑定，见 agent/credentials.py）──────────
+    def _credentials_path(self):
+        cfg = self.config.get('credentials', {}) or {}
+        raw = str(cfg.get('file') or '').strip()
+        if raw:
+            p = Path(raw).expanduser()
+            return p if p.is_absolute() else (self.ws.root / p)
+        return self.ws.root / '.agent' / 'credentials.enc.json'
+
+    def credentials_status(self) -> dict:
+        from agent import credentials as _cred
+        meta = _cred.credentials_meta(self._credentials_path())
+        meta.update({
+            'unlocked': self._credentials_unlocked,
+            'keys': sorted(self._credential_values) if
+                    self._credentials_unlocked else [],
+            'stale': self._credentials_stale,
+            'cryptography_available': _cred.cryptography_available(),
+            'config_has_key': bool(
+                (self.config.get('model', {}) or {}).get('api_key')),
+        })
+        return meta
+
+    def _apply_credential_values(self, values: dict):
+        """解锁/迁移后把明文只放进内存并生效；绝不写回 config/日志。"""
+        self._credential_values = dict(values)
+        self._credentials_unlocked = True
+        self._credentials_stale = False
+        if values.get('model.api_key'):
+            self._api_key_plain = values['model.api_key']
+            self.llm = self._make_llm()
+        try:
+            from agent.mcp import manager as _mcp
+            _mcp.configure(self._servers_for_runtime(
+                (self.config.get('mcp') or {}).get('servers') or []))
+        except Exception as e:
+            log.warning('凭证生效后 MCP 重连失败: %s', e)
+
+    def unlock_credentials(self, passphrase: str) -> dict:
+        from agent import credentials as _cred
+        values = _cred.load_credentials(self._credentials_path(),
+                                        passphrase)
+        self._apply_credential_values(values)
+        log.info('加密凭证已解锁（%d 项）', len(values))
+        return self.credentials_status()
+
+    def lock_credentials(self) -> dict:
+        had_key = bool(self._credential_values.get('model.api_key'))
+        self._credential_values = {}
+        self._credentials_unlocked = False
+        if had_key and not (self.config.get('model', {}) or {}).get('api_key'):
+            self._api_key_plain = ''
+            self.llm = self._make_llm()
+        try:
+            from agent.mcp import manager as _mcp
+            _mcp.configure(self._servers_for_runtime(
+                (self.config.get('mcp') or {}).get('servers') or []))
+        except Exception as e:
+            log.warning('凭证锁定后 MCP 重连失败: %s', e)
+        log.info('加密凭证已锁定')
+        return self.credentials_status()
+
+    def _collect_config_secrets(self) -> dict:
+        """收集 config 里的明文凭据（内存解密，不落盘不记日志）。"""
+        values = {}
+        if self._api_key_plain:
+            values['model.api_key'] = self._api_key_plain
+        for srv in (self.config.get('mcp') or {}).get('servers') or []:
+            name = str((srv or {}).get('name') or '')
+            env = self._decrypt_mcp_env((srv or {}).get('env') or {})
+            for k, v in env.items():
+                if v:
+                    values['mcp.%s.env.%s' % (name, k)] = v
+        return values
+
+    def migrate_credentials(self, passphrase: str) -> dict:
+        """用户触发的一键迁移：config 凭据 -> 加密文件，验证可解密后
+        才从 config 移除。任一步失败 config 原样保留、不自动删。
+
+        加密文件已存在时口令必须能解开它（合并写入，同名覆盖）；
+        不存在时以该口令新建。迁移后凭据保持解锁生效，config 里
+        model.api_key 置空、MCP env 对应项移除（运行时靠内存值）。
+        """
+        from agent import credentials as _cred
+        path = self._credentials_path()
+        values = {}
+        if path.is_file():
+            values = _cred.load_credentials(path, passphrase)
+        collected = self._collect_config_secrets()
+        if not collected and not values:
+            raise _cred.CredentialsError(
+                'config 里没有可迁移的凭据（api_key 与 MCP 环境变量均为空）')
+        values.update(collected)
+        _cred.save_credentials(path, values, passphrase)
+        # 验证：重新读盘解密，逐项对上才许动 config
+        back = _cred.load_credentials(path, passphrase)
+        if back != values:
+            raise _cred.CredentialsError(
+                '迁移验证失败（解密结果不一致），config 未改动')
+        snap = self._snapshot_config_state()
+        try:
+            m = self.config.setdefault('model', {})
+            if 'model.api_key' in collected:
+                m['api_key'] = ''
+            for srv in (self.config.get('mcp') or {}).get('servers') or []:
+                name = str((srv or {}).get('name') or '')
+                env = srv.get('env') or {}
+                for k in list(env):
+                    if 'mcp.%s.env.%s' % (name, k) in collected:
+                        del env[k]
+                srv['env'] = env
+            self._persist()
+        except Exception:
+            self._restore_config_state(snap)
+            raise
+        self._apply_credential_values(values)
+        log.info('凭据迁移完成（%d 项已入加密文件，config 已移除）',
+                 len(collected))
+        status = self.credentials_status()
+        status['migrated_keys'] = sorted(collected)
+        return status
 
     def save_mcp_server(self, srv: dict, original_name: str = None):
         """设置页增删改 MCP server：校验 -> 写 config -> 立即重连。
@@ -1352,6 +1847,10 @@ class Handler(BaseHTTPRequestHandler):
         '/api/workspace/delete': '_post_api_workspace_delete',
         '/api/ui': '_post_api_ui',
         '/api/settings': '_post_api_settings',
+        '/api/deps/install': '_post_api_deps_install',
+        '/api/credentials/unlock': '_post_api_credentials_unlock',
+        '/api/credentials/lock': '_post_api_credentials_lock',
+        '/api/credentials/migrate': '_post_api_credentials_migrate',
         '/api/mcp/reload': '_post_api_mcp_reload',
         '/api/mcp/resource': '_post_api_mcp_resource',
         '/api/mcp/save': '_post_api_mcp_save',
@@ -1387,6 +1886,8 @@ class Handler(BaseHTTPRequestHandler):
         '/api/model/status': '_get_api_model_status',
         '/api/config': '_get_api_config',
         '/api/settings': '_get_api_settings',
+        '/api/deps': '_get_api_deps',
+        '/api/credentials': '_get_api_credentials',
         '/api/ui': '_get_api_ui',
         '/api/rag/index': '_get_api_rag_index',
         '/api/rag/search': '_get_api_rag_search',
@@ -1600,6 +2101,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_api_settings(self, qs, path):
         return self._json(self._settings())
+
+    def _get_api_deps(self, qs, path):
+        # 办公依赖检测 + 将执行的安装命令（触发前先给用户看，见设置页）
+        from agent import deps as _deps
+        return self._json(_deps.install_plan(self.app._deps_program_dir))
+
+    def _get_api_credentials(self, qs, path):
+        # 只回状态与键名，绝不回明文值
+        return self._json(self.app.credentials_status())
 
     def _get_api_ui(self, qs, path):
         from server.storepath import load_ui
@@ -1985,6 +2495,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._auth_fail()
         if not self._mutation_allowed():
             return self._err(403, '跨站请求已拒绝')
+        if getattr(self.app, '_switching', False) and path not in (
+                '/api/page/open', '/api/page/close', '/api/page/alive',
+                '/api/stop', '/api/confirm', '/api/answer'):
+            return self._err(409, '工作区切换中，请稍后再试')
         try:
             name = self._POST_ROUTES.get(path)
             if name is not None:
@@ -1995,7 +2509,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def _post_api_chat(self, qs):
-        return self._handle_chat()
+        if not self.app._begin_activity():
+            return self._err(409, '工作区切换中，请稍后再试')
+        try:
+            return self._handle_chat()
+        finally:
+            self.app._end_activity()
 
     def _post_api_session_new(self, qs):
         d = self._read_json_body()
@@ -2189,6 +2708,8 @@ class Handler(BaseHTTPRequestHandler):
     def _post_api_batch(self, qs):
         # 创建批量作业（B8）
         d = self._read_json_body()
+        if not self.app._begin_activity():
+            return self._err(409, '工作区切换中，请稍后再试')
         try:
             job = self.app.batch.create(d.get('name'), d.get('template'),
                                         d.get('files'),
@@ -2199,6 +2720,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(404, str(e))
         except ValueError as e:
             return self._err(400, str(e))
+        finally:
+            self.app._end_activity()
         log.info('批量作业创建: %s (%d 项)', job['name'], len(job['items']))
         return self._json({"ok": True, "job": self.app.batch._summary(job)})
 
@@ -2257,42 +2780,118 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_api_settings(self, qs):
         d = self._read_json_body()
-        # 工作台目录（D）：只校验 + 写 config，热切换风险大（会话/记忆/RAG/作业
-        # 都绑在当前 root 上），所以留到重启生效。
-        wsr = str((d.get('workspace') or {}).get('root') or '').strip()
+        if not isinstance(d, dict):
+            return self._err(400, '设置必须是对象')
+        ws_sec = d.get('workspace')
+        if ws_sec is not None and not isinstance(ws_sec, dict):
+            return self._err(400, '配置 workspace 必须是对象')
+        if (ws_sec or {}).get('root') is not None and \
+                not isinstance((ws_sec or {}).get('root'), str):
+            return self._err(400, '配置 workspace.root 必须是字符串')
+        # 校验前置：同单既改工作区又改模型等字段时，先把全部字段
+        # 验完，校验不过直接报错、绝不切换——否则先切后存失败，
+        # 接口报保存失败、前端不刷新，用户以为还在旧区，实际已切。
+        try:
+            self.app.validate_settings_update(
+                model=d.get('model'), limits=d.get('limits'),
+                rag=d.get('rag'), security=d.get('security'),
+                prompt=d.get('prompt'), memory=d.get('memory'),
+                mcp=d.get('mcp'))
+        except ValueError as e:
+            return self._err(
+                400, f'设置校验失败，未保存、未切换工作区: {e}')
+        # 工作台目录：热切换免重启（任务运行中拒绝，见 switch_workspace）。
+        # 先切换、再 save_config：同一次保存里的模型等修改落到新工作区
+        # 的 config 上（设置页文案已明示）；切换被拒时整单不保存。
+        wsr = str((ws_sec or {}).get('root') or '').strip()
+        switched = False
         if wsr:
             try:
                 if self.app.program_dir:
                     from server.storepath import abspath_from_program
                     wsr = abspath_from_program(self.app.program_dir, wsr)
-                cand = Workspace(wsr)
-            except (ValueError, PermissionError) as e:
-                return self._err(400, f'工作台路径无效: {e}')
-            cfg_root = str(((self.app.config.get('workspace') or {})
-                            .get('root') or self.app.ws.root))
-            same_cfg = (os.path.normcase(os.path.abspath(str(cand.root)))
-                        == os.path.normcase(os.path.abspath(cfg_root)))
-            if not same_cfg:
-                # 与「已保存值」比，而不是与运行中的 root 比：
-                # 否则改回当前目录时永远写不回去，restart_required 会卡在 true
-                _old_root = (self.app.config.get('workspace') or {}).get('root')
-                self.app.config.setdefault('workspace', {})['root'] = \
-                    str(cand.root)
-                try:
-                    self.app._persist()
-                except Exception:
-                    self.app.config.setdefault('workspace', {})['root'] = _old_root
-                    raise
-                if self.app.program_dir:
-                    from server.storepath import write_pointer
-                    write_pointer(self.app.program_dir, str(cand.root))
-                log.info('工作台目录已改（重启生效）: %s', cand.root)
-        self.app.save_config(model=d.get('model'), limits=d.get('limits'),
-                             rag=d.get('rag'), security=d.get('security'),
-                             prompt=d.get('prompt'), memory=d.get('memory'))
-        if d.get('mcp') is not None:
-            self.app.set_mcp_enabled(d.get('mcp') or [])
+                switched = bool(
+                    self.app.switch_workspace(wsr).get('switched'))
+            except WorkspaceSwitchError as e:
+                return self._err(e.status, str(e))
+        try:
+            self.app.save_config(model=d.get('model'),
+                                 limits=d.get('limits'),
+                                 rag=d.get('rag'),
+                                 security=d.get('security'),
+                                 prompt=d.get('prompt'),
+                                 memory=d.get('memory'))
+            if d.get('mcp') is not None:
+                self.app.set_mcp_enabled(d.get('mcp') or [])
+        except Exception as e:
+            if switched:
+                # 校验已前置，走到这里只剩落盘/加密等残余失败：
+                # 工作区确实已切，必须明说并让前端刷新到新区，
+                # 绝不能只报「保存失败」误导用户以为还在旧区。
+                return self._json({
+                    'error': f'已切换到新工作区（{self.app.ws.root}），'
+                             f'但设置保存失败: {e}。页面将刷新到新工作'
+                             f'区，请检查后重新保存。',
+                    'workspace_switched': True,
+                    'workspace': _workspace_status(self.app)}, 500)
+            return self._err(500, f'设置保存失败: {e}')
         return self._json(self._settings())
+
+    def _post_api_deps_install(self, qs):
+        # 一键安装办公依赖：必须带 confirm=true（前端先展示完整命令、
+        # 用户确认后才发），绝不自动联网；任务运行中拒绝，避免 pip
+        # 写 vendor/ 时与正在 import 的 agent 撞车。
+        d = self._read_json_body()
+        from agent import deps as _deps
+        plan = _deps.install_plan(self.app._deps_program_dir)
+        if not d.get('confirm'):
+            return self._err(400, '安装前需先确认命令：' +
+                             (plan['command_display'] or '（无需安装）'))
+        if self.app.busy or self.app.batch.running():
+            return self._err(409, '有任务正在运行，结束后再安装依赖')
+        if self.app._deps_installing:
+            return self._err(409, '依赖安装已在进行中')
+        if not self.app._begin_activity():
+            return self._err(409, '工作区切换中，请稍后再试')
+        self.app._deps_installing = True
+        try:
+            result = _deps.install_deps(self.app._deps_program_dir)
+        finally:
+            self.app._deps_installing = False
+            self.app._end_activity()
+        return self._json(result, 200 if result['ok'] else 502)
+
+    def _post_api_credentials_unlock(self, qs):
+        d = self._read_json_body()
+        from agent.credentials import CredentialsError
+        if not self.app._begin_activity():
+            return self._err(409, '工作区切换中，请稍后再试')
+        try:
+            return self._json(self.app.unlock_credentials(
+                str(d.get('passphrase') or '')))
+        except CredentialsError as e:
+            return self._err(400, str(e))
+        finally:
+            self.app._end_activity()
+
+    def _post_api_credentials_lock(self, qs):
+        self._read_json_body()
+        return self._json(self.app.lock_credentials())
+
+    def _post_api_credentials_migrate(self, qs):
+        d = self._read_json_body()
+        pw = str(d.get('passphrase') or '')
+        if pw != str(d.get('confirm') or ''):
+            return self._err(400, '两次输入的口令不一致')
+        from agent.credentials import CredentialsError
+        if not self.app._begin_activity():
+            return self._err(409, '工作区切换中，请稍后再试')
+        try:
+            return self._json(self.app.migrate_credentials(pw))
+        except CredentialsError as e:
+            return self._err(400, str(e))
+        finally:
+            self.app._end_activity()
 
     def _post_api_mcp_reload(self, qs):
         # 手动重连某个 MCP server（B5）
@@ -3637,6 +4236,8 @@ def serve(config: dict, host: str = None, port: int = None, config_path: str = N
                          name='instance-lock-heartbeat', daemon=True).start()
     server.agent_server = app
     app._httpd = server
+    app._bind_host = bind_host
+    app._bind_port = bound_port
     app.start_exit_watchdog()
     if bound_port != bind_port:
         print(f"[WARN] 端口 {bind_port} 被占用，已改用 {bound_port}")

@@ -428,10 +428,11 @@ $('#btnSettings').onclick = async () => {
 
     <div class="st-pane" data-p="run">
     <h4>工作台目录</h4>
-    <label>根目录（inputs / outputs / notes / .agent 都在它下面；改完需重启工作台生效）
+    <label>根目录（inputs / outputs / notes / .agent 都在它下面；保存即热切换免重启，有任务运行时会拒绝切换）
       <input type="text" id="stWsRoot" value="${esc((d.workspace || {}).root || '')}"></label>
     <div class="muted" id="stWsHint">${(d.workspace || {}).restart_required
-      ? ico('warn') + ' 已保存新路径，重启工作台后生效' : ''}</div>
+      ? ico('warn') + ' 已保存路径与当前运行目录不一致，点保存将热切换过去' : ''}</div>
+    <div class="muted">注意：若本次保存同时改了工作台目录，本单里的模型 / 运行 / 安全等修改会写入<b>新工作区</b>的 config，不会留在旧工作区。</div>
 
     <h4>运行参数</h4>
     <label>历史压缩阈值（字符，会话历史超过后自动压缩，0=关闭）
@@ -473,8 +474,27 @@ $('#btnSettings').onclick = async () => {
     <div class="muted" id="stAllow"></div>
     <div class="btns"><button class="btn small" id="stAllowClear">清除记住的命令前缀</button></div>
 
+    <h4>跨机加密凭证</h4>
+    <div id="stCred" class="muted">检测中…</div>
+    <label>口令（解锁 / 迁移共用；口令不保存，忘了无法恢复）
+      <input type="password" id="stCredPw" autocomplete="off" placeholder="至少 8 个字符"></label>
+    <label>再次输入口令（仅迁移时核对）
+      <input type="password" id="stCredPw2" autocomplete="off"></label>
+    <div class="btns">
+      <button class="btn small" id="stCredUnlock">解锁</button>
+      <button class="btn small" id="stCredMigrate">把 config 里的凭据迁入加密文件</button>
+      <button class="btn small ghost" id="stCredLock">锁定</button>
+      <span class="muted" id="stCredInfo"></span>
+    </div>
+    <div class="muted">加密文件可拷贝到新机器同步，输口令解锁；迁移验证可解密后才从 config 移除原凭据。局域网访问时口令经 http 传输，只在可信网络操作。</div>
+    <h4>办公依赖（Word / Excel / PPT / PDF / 图片）</h4>
+    <div id="stDeps" class="muted">检测中…</div>
+    <div class="btns">
+      <button class="btn small" id="stDepsInstall">${ico('box')} 一键安装缺失依赖</button>
+      <span class="muted" id="stDepsInfo"></span>
+    </div>
+    <div class="muted" id="stDepsCmd" style="word-break:break-all"></div>
     <h4>任务与备份</h4>
-    <div id="stDeps" class="muted"></div>
     <div id="stJobs" class="muted"></div>
     <div class="btns">
       <a class="btn" href="/api/backup">${ico('box')} 备份工作台（zip）</a>
@@ -608,13 +628,106 @@ $('#btnSettings').onclick = async () => {
   }
   const themeBtn = $('#stTheme');
   if (themeBtn) themeBtn.onclick = toggleTheme;
-  // 可选依赖 / 日志：离线机排查问题的两个入口，不再只能看启动控制台
-  fetch('/api/health').then((r) => r.json()).then((hd) => {
-    const labels = { 'python-docx': 'Word', openpyxl: 'Excel', 'python-pptx': 'PPT', pypdf: 'PDF', Pillow: '图片' };
-    const deps = hd.deps || {};
-    $('#stDeps').innerHTML = '依赖：' + Object.keys(labels).map((k) =>
-      `${esc(labels[k])} ${deps[k] ? ico('check') : ico('warn')}`).join(' · ');
-  }).catch(() => {});
+  // 办公依赖：检测（版本/来源）+ 一键安装。点安装先把将执行的完整
+  // 命令给用户确认，确认后才发请求——绝不自动联网（见 agent/deps.py）。
+  let depsPlan = null;
+  const renderDeps = (plan, results) => {
+    const rows = results || plan.deps || [];
+    const srcLabel = { vendor: '本地 vendor', system: '系统', missing: '未安装' };
+    $('#stDeps').innerHTML = rows.map((d) =>
+      `${esc(d.label)}（${esc(d.package)}${d.version ? ' ' + esc(d.version) : ''}）` +
+      (d.available ? ico('check') : ico('warn')) + ' ' + esc(srcLabel[d.source] || d.source) +
+      (d.verify_error ? ' ' + esc(d.verify_error) : '')).join('<br>');
+    const btn = $('#stDepsInstall');
+    if (btn) btn.disabled = !(plan.missing || []).length || !!plan.frozen;
+    $('#stDepsCmd').textContent = plan.command_display
+      ? '将执行：' + plan.command_display + '（装到程序目录 vendor/，不污染系统环境）'
+      : (plan.frozen ? '打包 exe 已内置五个办公库，无需安装'
+                     : '五个办公依赖都已可用，无需安装');
+  };
+  const loadDeps = async () => {
+    try {
+      const r = await fetch('/api/deps');
+      depsPlan = await r.json();
+      renderDeps(depsPlan);
+      $('#stDepsInfo').textContent = depsPlan.offline_hint || '';
+    } catch (e) { $('#stDeps').textContent = '依赖检测失败：' + e.message; }
+  };
+  loadDeps();
+  // 跨机加密凭证：状态只显示键名，口令只发给本机接口、不保存
+  const renderCred = (c) => {
+    $('#stCred').textContent = !c.exists
+      ? '尚无加密凭证文件（' + c.path + '）；点迁移可把 config 里的 api_key / MCP 密钥迁入'
+      : ('加密文件：' + c.path + '（算法 ' + c.algorithm + '）' +
+         (c.unlocked ? '，已解锁：' + (c.keys || []).join('、')
+                     : '，未解锁') +
+         (c.stale ? '；注意：解锁后改过 key，加密文件已过期，请重新迁移' : ''));
+  };
+  const loadCred = async () => {
+    try { renderCred(await (await fetch('/api/credentials')).json()); }
+    catch (e) { $('#stCred').textContent = '凭证状态检测失败：' + e.message; }
+  };
+  loadCred();
+  const credPost = async (path, body, okMsg) => {
+    const info = $('#stCredInfo');
+    info.textContent = '处理中…';
+    try {
+      const r = await fetch(path, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      renderCred(d);
+      info.textContent = okMsg;
+    } catch (e) { info.textContent = '失败：' + e.message; }
+    finally {
+      // 成功失败都清空口令框：失败时口令留在框里既不安全，
+      // 也容易让人误以为已经生效。
+      $('#stCredPw').value = ''; $('#stCredPw2').value = '';
+    }
+  };
+  $('#stCredUnlock').onclick = () =>
+    credPost('/api/credentials/unlock',
+             { passphrase: $('#stCredPw').value }, '已解锁并生效');
+  $('#stCredLock').onclick = () =>
+    credPost('/api/credentials/lock', {}, '已锁定');
+  $('#stCredMigrate').onclick = () => {
+    if (!confirm('把 config 里的 api_key / MCP 密钥迁入加密文件，' +
+        '验证可解密后从 config 移除。口令忘了将无法恢复，确定？')) return;
+    credPost('/api/credentials/migrate',
+             { passphrase: $('#stCredPw').value,
+               confirm: $('#stCredPw2').value },
+             '迁移完成，config 已移除原凭据');
+  };
+  $('#stDepsInstall').onclick = async () => {
+    if (!depsPlan || !depsPlan.command_display) return;
+    if (!confirm('将执行以下命令安装缺失依赖（' +
+        (depsPlan.mode === 'local-wheels' ? '只用本地 wheels，不联网' : '需要联网下载') +
+        '）：\n\n' + depsPlan.command_display + '\n\n确定安装？')) return;
+    const btn = $('#stDepsInstall');
+    btn.disabled = true;
+    $('#stDepsInfo').textContent = '安装中…（可能要几分钟，不要关页面）';
+    try {
+      const r = await fetch('/api/deps/install', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }) });
+      const d = await r.json().catch(() => ({}));
+      if (d.results) renderDeps(depsPlan, d.results);
+      await loadDeps();
+      $('#stDepsInfo').textContent = d.ok
+        ? '安装完成，逐项验证见上'
+        : ('安装失败：' + (d.error || r.status) + '。' + (d.hint || ''));
+      if (d.ok) toast('办公依赖安装完成');
+    } catch (e) {
+      $('#stDepsInfo').textContent = '安装请求失败：' + e.message;
+    } finally {
+      // 恢复到 loadDeps 的判定状态（无缺失/打包版保持禁用），
+      // 不能无条件 re-enable 覆盖它；depsPlan 还没拿到时放行，
+      // onclick 里有空守卫。
+      btn.disabled = !!depsPlan &&
+        (!(depsPlan.missing || []).length || !!depsPlan.frozen);
+    }
+  };
   const logBox = document.querySelector('.logs-box');
   if (logBox) logBox.ontoggle = async () => {
     if (!logBox.open) return;
@@ -696,15 +809,22 @@ $('#btnSettings').onclick = async () => {
                .map((c) => ({ name: c.dataset.name, enabled: c.checked })) }) });
     } catch (e) { return toast('保存失败：' + e.message, true); }
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) return toast(d.error || '保存失败', true);
-    const wsr = d.workspace || {};
-    if (wsr.restart_required) {
-      toast('设置已保存；工作台目录需重启后生效', true);
-      const hint = $('#stWsHint');
-      if (hint) hint.innerHTML = ico('warn') + ' 已保存新路径，重启工作台后生效';
-    } else {
-      toast('设置已保存并生效');
+    if (!r.ok) {
+      toast(d.error || '保存失败', true);
+      // 后端明说已切换到新工作区只是保存失败：必须刷新到新区，
+      // 不能停在旧页面误导用户以为还在旧工作区。
+      if (d.workspace_switched) setTimeout(() => location.reload(), 1500);
+      return;
     }
+    const wsr = d.workspace || {};
+    if (wsr.root && state.wsRoot && wsr.root !== state.wsRoot) {
+      // 已热切换到新工作区：会话/记忆/文件都换了一套，刷新页面重拉
+      toast('已切换到新工作区，正在刷新…');
+      state.wsRoot = wsr.root;
+      setTimeout(() => location.reload(), 600);
+      return;
+    }
+    toast('设置已保存并生效');
     $('#stKey').value = '';
     $('#stTestOut').textContent = '';
   };

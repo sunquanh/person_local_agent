@@ -70,7 +70,8 @@ def check_env(cfg: dict) -> bool:
             print(f"  ✅ {name}（{labels.get(name, '')}）已安装")
         else:
             print(f"  ⚠️ {name}（{labels.get(name, '')}）未安装，相关工具不可用")
-            print(f"     离线机安装: pip install {name}")
+            print(f"     安装: 设置页「安全与数据」一键安装（装到程序目录 vendor/），"
+                  f"或把 wheels 放进程序目录 wheels/ 后离线安装")
 
     # 3) 前端资源
     missing = [f for f in ('markdown-it.min.js', 'highlight.min.js', 'github.min.css')
@@ -132,7 +133,7 @@ def validate_config(cfg: dict) -> dict:
     sections = {'model': dict, 'workspace': dict, 'server': dict,
                 'limits': dict, 'rag': dict, 'memory': dict,
                 'prompt': dict, 'mcp': dict, 'security': dict,
-                'logging': dict}
+                'logging': dict, 'credentials': dict}
     for name, typ in sections.items():
         if name in cfg and not isinstance(cfg[name], typ):
             raise ValueError(f'配置 {name} 必须是对象，收到 {cfg[name]!r}')
@@ -191,6 +192,9 @@ def validate_config(cfg: dict) -> dict:
         if k in lgc and str(lgc[k]).strip().upper() not in (
                 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
             raise ValueError(f'配置 logging.{k} 必须是 DEBUG/INFO/WARNING/ERROR/CRITICAL')
+    cred = cfg.get('credentials') or {}
+    if 'file' in cred and not isinstance(cred['file'], str):
+        raise ValueError('配置 credentials.file 必须是字符串')
     rag = cfg.get('rag') or {}
     if 'enabled' in rag and not isinstance(rag['enabled'], bool):
         raise ValueError('配置 rag.enabled 必须是布尔值')
@@ -265,6 +269,14 @@ def main():
         except Exception as e:
             print(f"⚠️  API Key 解密失败（{e}），将以空 key 启动，请在设置/配置中重新加密")
             cfg['model']['api_key'] = ''
+
+    # 办公依赖 vendor/（设置页一键安装目标）要在环境检测前进 sys.path，
+    # 否则装好的包会被报成未安装（与 AgentServer 同口径，见 agent/deps.py）
+    try:
+        from agent import deps as _deps
+        _deps.ensure_vendor_path(BASE_DIR)
+    except Exception:
+        pass
 
     # 启动环境检测：工作台目录不可用（盘符缺失等）时明确提示并退出，避免裸 traceback
     if not check_env(cfg):

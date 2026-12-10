@@ -152,6 +152,14 @@ class Rag:
                 self._rebuild_fts()
                 self.db.commit()
 
+    def close(self):
+        """关掉 sqlite 连接（工作区热切换时释放旧库；重复关无碍）。"""
+        with self._lock:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+
     # ── 索引 ────────────────────────────────────────────────────
     def refresh(self) -> dict:
         """增量重建：按 mtime 检测变化，删除失效文件，重算 df。返回统计。"""

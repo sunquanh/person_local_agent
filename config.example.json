@@ -39,5 +39,8 @@
   "logging": {
     "level": "INFO",
     "console_level": "WARNING"
+  },
+  "credentials": {
+    "file": ""
   }
 }

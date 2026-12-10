@@ -74,6 +74,34 @@ class BatchRunner:
         """是否有批量项正在执行（用于避免后台记忆提取与批量抢同一个推理槽）。"""
         return self._cur is not None
 
+    def active(self) -> bool:
+        """有正在跑或排队待跑的作业（工作区热切换的拒绝条件）。
+
+        只看 _cur 不够：两项之间 _cur 短暂为 None，但作业还没跑完，
+        这时切走会让 worker 拿新工作区的 ws 跑旧作业的文件。
+        """
+        if self._cur is not None:
+            return True
+        with self._lock:
+            return any(j.get('status') in ('running', 'pending')
+                       for j in self.jobs.values())
+
+    def rebind(self, root) -> None:
+        """工作区热切换：台账根换到新工作区并重新加载其作业。
+
+        调用方须保证 active() 为 False。旧工作区的作业台账原地保留，
+        切回去时重新 _load 即可恢复（未跑完的按重启口径置暂停）。
+        """
+        with self._lock:
+            self.root = Path(root) / '.agent' / 'jobs'
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.error('批量作业目录创建失败: %s', e)
+            self.jobs = {}
+            self._load()
+        self._wake.set()
+
     def _dir(self, job_id: str) -> Path:
         if not valid_job_id(job_id):
             raise PermissionError(f'非法作业 id: {job_id}')
