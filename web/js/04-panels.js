@@ -377,8 +377,8 @@ if (panelMq.addEventListener) panelMq.addEventListener('change', syncPanelBtn);
 else if (panelMq.addListener) panelMq.addListener(syncPanelBtn);
 syncPanelBtn();
 
-/* ── 会话栏抽屉：≤720px 滑出，不再横向滚动 ─────────────── */
-const sbMq = window.matchMedia('(max-width: 720px)');
+/* ── 会话栏抽屉：≤1024px 自动收起为抽屉，不再横向滚动 ─── */
+const sbMq = window.matchMedia('(max-width: 1024px)');
 function sbOpen() { return document.body.classList.contains('sb-open'); }
 function setSidebar(open) {
   document.body.classList.toggle('sb-open', !!open);
@@ -398,13 +398,12 @@ else if (sbMq.addListener) sbMq.addListener(() => { if (!sbMq.matches) setSideba
 
 $('#btnBatch').onclick = () => openBatch();
 
-/* ── 右栏检查器 Tab：任务 / 工具 / 产物（三块不再争高度）── */
+/* ── 右栏检查器 Tab：工具 / 产物（任务已挪到左栏任务中心）── */
 let rpTab = null;   // 用户手动选的 tab；其无内容时自动回退到有内容的面板
 function rpHas() {
   // 按“内容”判断，而不是按面板容器的 hidden：容器可能残留上一轮的状态
   // （例如停止后工具面板已清空但没来得及收起），会误报“有内容”并挡住空态。
   return {
-    todo: ($('#todoList') || {children: []}).children.length > 0,
     tool: $('#toolPanel').querySelectorAll('.tool-line, .tool-wait').length > 0,
     art: ($('#artifactList') || {children: []}).children.length > 0,
   };
@@ -412,8 +411,8 @@ function rpHas() {
 function rpActive() {
   const has = rpHas();
   if (rpTab && has[rpTab]) return rpTab;
-  // 运行中优先看工具（实时状态）；空闲时优先看任务清单（本轮计划）
-  const order = state.busy ? ['tool', 'todo', 'art'] : ['todo', 'tool', 'art'];
+  // 运行中优先看工具（实时状态）；任务清单已挪到左栏任务中心
+  const order = ['tool', 'art'];
   return order.find((k) => has[k]) || null;
 }
 function syncRightPanel() {
@@ -425,8 +424,6 @@ function syncRightPanel() {
   bar.classList.toggle('hidden', !active);
   const empty = $('#rpEmpty');
   if (empty) empty.classList.toggle('hidden', !!active);
-  // 容器跟随内容一起收起，避免留下空白卡片
-  if (!has.todo) $('#todoPanel').classList.add('hidden');
   if (!has.tool) $('#toolPanel').classList.add('hidden');
   if (!has.art) $('#artifactPanel').classList.add('hidden');
   bar.querySelectorAll('button').forEach((b) => {
@@ -439,8 +436,7 @@ function syncRightPanel() {
     b.setAttribute('aria-disabled', empty ? 'true' : 'false');
     b.setAttribute('aria-selected', b.dataset.tab === active ? 'true' : 'false');
   });
-  const tn = $('#rpTodoN'), kn = $('#rpToolN'), an = $('#rpArtN');
-  if (tn) tn.textContent = ($('#todoProgress').textContent || '').trim();
+  const kn = $('#rpToolN'), an = $('#rpArtN');
   if (kn) kn.textContent = String($('#sessionTools').querySelectorAll('.tool-line').length || '');
   if (an) an.textContent = String($('#artifactList').children.length || '');
 }
@@ -562,6 +558,8 @@ async function checkRunBanner() {
     try {
       const r = await fetch('/api/jobs');
       const d = await r.json();
+      // 任务中心接同一份回包（不另起轮询）：跨会话任务列表 + 会话「最近任务」行
+      if (typeof renderWorkbench === 'function') renderWorkbench(d);
       const mine = !!d.running && d.running_sid && d.running_sid === state.cur;
       b.classList.toggle('hidden', !mine);
       // 侧栏“运行中”圆点：会话再多也能看出哪个在跑（对标多任务工作台）

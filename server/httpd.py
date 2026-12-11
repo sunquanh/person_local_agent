@@ -2181,14 +2181,37 @@ class Handler(BaseHTTPRequestHandler):
                 title = self.app.sessions.title(self.app._running_sid)
             except Exception:
                 title = ''
-        return self._json({"jobs": self.app._jobs, "queue": len(self.app._queue),
-                           "running": bool(self.app._running),
-                           "running_sid": self.app._running_sid or '',
-                           "running_title": title,
-                           "running_owner_is_me": bool(
-                               self.app._running_owner and cid
-                               and self.app._running_owner == cid),
-                           "started_at": self.app._run_started})
+        payload = {"jobs": self.app._jobs, "queue": len(self.app._queue),
+                   "running": bool(self.app._running),
+                   "running_sid": self.app._running_sid or '',
+                   "running_title": title,
+                   "running_owner_is_me": bool(
+                       self.app._running_owner and cid
+                       and self.app._running_owner == cid),
+                   "started_at": self.app._run_started}
+        # 跨会话汇总（工作台任务中心用）：运行记录 + 批量作业 + 每会话最新批量进度。
+        # 任一汇总失败都不能拖垮原有字段（断流续看依赖 running/running_sid）。
+        try:
+            payload["runs"] = self.app.runs.recent()
+        except Exception:
+            payload["runs"] = []
+        try:
+            batch = self.app.batch.list()
+        except Exception:
+            batch = []
+        payload["batch"] = [{
+            "id": j.get("id", ""), "name": j.get("name", ""),
+            "status": j.get("status", ""), "counts": j.get("counts") or {},
+            "total": j.get("total") or 0, "created_at": j.get("created_at", ""),
+            "done_at": j.get("done_at", ""), "sid": j.get("sid") or "",
+            "output_dir": j.get("output_dir", ""),
+        } for j in batch]
+        by_session = {}
+        for j in payload["batch"]:  # list() 已按 created_at 倒序，首个即最新
+            if j["sid"] and j["sid"] not in by_session:
+                by_session[j["sid"]] = j
+        payload["by_session"] = by_session
+        return self._json(payload)
 
     def _get_api_batch(self, qs, path):
         # 批量作业（B8）：带 id 返回单个台账（含逐项状态），否则返回列表
@@ -2740,7 +2763,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             job = self.app.batch.create(d.get('name'), d.get('template'),
                                         d.get('files'),
-                                        bool(d.get('preview')))
+                                        bool(d.get('preview')),
+                                        str(d.get('session_id')
+                                            or d.get('sid') or ''))
         except PermissionError as e:
             return self._err(400, str(e))
         except FileNotFoundError as e:

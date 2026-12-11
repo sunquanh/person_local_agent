@@ -469,7 +469,8 @@ async function batchCreate() {
     const r = await fetch('/api/batch', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, template, files,
-        preview: !!($('#bjPreview') || {}).checked }),
+        preview: !!($('#bjPreview') || {}).checked,
+        session_id: state.cur || '' }),
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || '创建失败');

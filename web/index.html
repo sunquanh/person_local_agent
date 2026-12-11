@@ -96,6 +96,19 @@
         <button id="sbSearchClear" class="sb-search-x hidden" title="清除" aria-label="清除搜索"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
     </div>
+    <section id="wbTasks" class="wb-tasks" aria-label="任务中心">
+      <div class="wb-head">
+        <span class="sb-label wb-label">任务中心</span>
+        <span id="wbCount" class="wb-count"></span>
+        <button id="btnWbToggle" class="btn ghost small" title="收起/展开任务中心"
+          aria-label="收起或展开任务中心" aria-expanded="true">收起</button>
+      </div>
+      <div id="wbList" class="wb-list"><div class="muted wb-empty">暂无任务</div></div>
+      <section id="todoPanel" class="hidden" role="tabpanel" aria-label="任务清单">
+        <div class="rp-title"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg> 任务清单 <span id="todoProgress" class="muted"></span></div>
+        <div id="todoList" class="todo-list"></div>
+      </section>
+    </section>
     <div class="sb-label" id="sbLabel">最近会话</div>
     <div id="sessionList" class="sb-list"></div>
     <div class="sb-foot">
@@ -215,7 +228,7 @@
     <div id="rpEmpty" class="rp-empty hidden">
       <div class="rp-empty-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18M3 9h12"/></svg></div>
       <p>跑一个任务后，这里会出现</p>
-      <p class="rp-empty-list"><b>任务清单</b><i>·</i><b>工具调用</b><i>·</i><b>产出物</b></p>
+      <p class="rp-empty-list"><b>工具调用</b><i>·</i><b>产出物</b></p>
       <p class="rp-empty-tip">Ctrl+J 可收起右栏</p>
       <div class="rp-empty-acts">
         <button class="btn small" id="rpEmptyNew">+ 新会话</button>
@@ -223,14 +236,9 @@
       </div>
     </div>
     <div id="rpTabs" class="hidden" role="tablist" aria-label="检查器">
-      <button data-tab="todo" role="tab" aria-selected="false"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg> 任务<span class="rp-n" id="rpTodoN"></span></button>
       <button data-tab="tool" role="tab" aria-selected="false"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg> 工具<span class="rp-n" id="rpToolN"></span></button>
       <button data-tab="art" role="tab" aria-selected="false"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg> 产物<span class="rp-n" id="rpArtN"></span></button>
     </div>
-    <section id="todoPanel" class="hidden" role="tabpanel" aria-label="任务清单">
-      <div class="rp-title"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg> 任务清单 <span id="todoProgress" class="muted"></span></div>
-      <div id="todoList" class="todo-list"></div>
-    </section>
 
     <section id="toolPanel" class="hidden" role="tabpanel" aria-label="工具调用">
       <details id="sessionTools" class="tools-block session-tools" open>
@@ -283,5 +291,6 @@
 <script src="js/07-memory.js"></script>
 <script src="js/08-tools.js"></script>
 <script src="js/09-boot.js"></script>
+<script src="js/10-workbench.js"></script>
 </body>
 </html>

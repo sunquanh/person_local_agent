@@ -140,6 +140,44 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 .sb-group{padding:var(--sp-12) var(--sp-16) var(--sp-4);font-size:var(--fs-xs);font-weight:600;letter-spacing:.08em;
   color:var(--muted);text-transform:uppercase}
 .sb-list{flex:1;overflow-y:auto;padding:var(--sp-2) var(--sp-10) var(--sp-12);display:flex;flex-direction:column;gap:var(--sp-2)}
+
+/* ── 工作台任务中心（左栏顶部）：跨会话批量 + 对话运行 ── */
+.wb-tasks{flex:none;display:flex;flex-direction:column;min-height:0;
+  border-bottom:1px solid var(--border);padding-bottom:var(--sp-8)}
+.wb-head{display:flex;align-items:center;gap:var(--sp-6);
+  padding:var(--sp-10) var(--sp-18) var(--sp-4)}
+.wb-head .wb-label{padding:0;flex:none}
+.wb-count{font-size:var(--fs-xs);color:var(--accent-h);font-weight:600}
+.wb-head .btn{margin-left:auto;padding:var(--sp-2) var(--sp-8);font-size:var(--fs-xs)}
+.wb-list{overflow-y:auto;max-height:38vh;display:flex;flex-direction:column;gap:var(--sp-2);
+  padding:var(--sp-2) var(--sp-10)}
+.wb-empty{padding:var(--sp-8) var(--sp-12);font-size:var(--fs-sm)}
+.wb-more{padding:var(--sp-6) var(--sp-12);font-size:var(--fs-xs);text-align:center}
+.wb-item{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-6);
+  width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:var(--r-md);
+  padding:var(--sp-8) var(--sp-10);cursor:pointer;color:var(--text)}
+.wb-item:hover{background:var(--panel3)}
+.wb-item.running{background:var(--panel3);border-color:var(--accent-tint)}
+.wb-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.wb-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-sm);line-height:1.4}
+.wb-meta{font-size:var(--fs-xs);color:var(--muted);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;line-height:1.3}
+.wb-st{flex:none;font-size:var(--fs-cap);font-weight:600;padding:0 var(--sp-6);line-height:1.6;
+  border-radius:var(--r-pill);background:var(--panel3);color:var(--muted)}
+.wb-st-run{background:var(--accent-tint);color:var(--accent-h)}
+.wb-st-done{background:var(--ok-tint);color:var(--ok-text)}
+.wb-st-err{background:var(--err-tint);color:var(--err-text)}
+.wb-bar{flex:1 1 100%;height:3px;border-radius:var(--r-pill);background:var(--border);overflow:hidden}
+.wb-bar i{display:block;height:100%;background:var(--accent);border-radius:var(--r-pill)}
+.wb-collapsed #wbList,.wb-collapsed #todoPanel{display:none}
+.wb-collapsed{padding-bottom:0;border-bottom:none}
+/* 左栏里的本轮任务清单（从右栏挪来，id 不变，03-render.js 照旧填） */
+#sidebar #todoPanel{padding:var(--sp-6) var(--sp-10) 0}
+#sidebar #todoPanel .rp-title{padding:var(--sp-2) var(--sp-2) 0}
+#sidebar #todoPanel .todo-list{max-height:24vh;overflow-y:auto}
+/* 会话列表「最近任务」一行小字 */
+.sess .t-task{font-size:var(--fs-xs);color:var(--muted);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;line-height:1.4;margin-top:1px}
 .sess{display:flex;align-items:center;gap:var(--sp-6);padding:var(--sp-10) var(--sp-10);border-radius:var(--r-md);cursor:pointer;
   transition:background .13s}
 .sess:hover{background:var(--panel3)}
@@ -385,9 +423,8 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 .rp-n{font-size:10px;line-height:1.6;padding:0 var(--sp-4);border-radius:var(--r-pill);
   background:var(--panel3);color:var(--muted);font-variant-numeric:tabular-nums}
 #rpTabs button.on .rp-n{background:var(--accent-tint);color:var(--accent-h)}
-#rightPanel[data-tab="todo"] #toolPanel,#rightPanel[data-tab="todo"] #artifactPanel,
-#rightPanel[data-tab="tool"] #todoPanel,#rightPanel[data-tab="tool"] #artifactPanel,
-#rightPanel[data-tab="art"] #todoPanel,#rightPanel[data-tab="art"] #toolPanel{
+#rightPanel[data-tab="tool"] #artifactPanel,
+#rightPanel[data-tab="art"] #toolPanel{
   display:none!important}
 #toolPanel .tools-block{margin-top:var(--sp-6)}
 #toolPanel .tools-block{background:var(--panel)}
@@ -1154,9 +1191,8 @@ body{min-width:720px}
   #chatHead{padding:var(--sp-10) var(--sp-12)}
 }
 
-/* ── 会话栏：≤720px 改为抽屉（滑出 + 遮罩），不再横向滚动 ── */
-@media (max-width:720px){
-  body{min-width:0}
+/* ── 工作台左栏：≤1024px 自动收起为抽屉（汉堡键 / Ctrl+B 打开），对话列独占宽度 ── */
+@media (max-width:1024px){
   #sidebar{position:fixed;left:0;top:0;bottom:0;width:min(300px,86vw);min-width:0;
     z-index:var(--z-drawer-l);transform:translateX(-102%);transition:transform .2s ease;
     box-shadow:var(--shadow-lg)}
@@ -1167,6 +1203,10 @@ body{min-width:720px}
   #rzLeft{display:none}
   #btnMenu{display:inline-flex}
   #btnSbClose{display:inline-flex}
+}
+/* ── 手机：≤720px 只留对话 ── */
+@media (max-width:720px){
+  body{min-width:0}
   /* 窄屏顶栏拥挤：“检查”只留图标，文字由 aria-label 承担 */
   #btnPanel .btn-label{display:none}
 }

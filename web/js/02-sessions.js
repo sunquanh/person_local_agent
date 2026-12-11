@@ -91,10 +91,15 @@ function renderSessions() {
     const runDot = (state.runningSids && state.runningSids.has(s.id))
       ? '<span class="run-dot" title="正在运行"></span>' : '';
     const preview = s.preview ? `<span class="t-prev">${esc(s.preview)}</span>` : '';
+    // 最近任务：批量进度 / 对话运行状态（任务中心回包派生，无数据时不显示）
+    const taskLine = (typeof wbSessionLine === 'function')
+      ? wbSessionLine(s.id) : '';
+    const taskHtml = taskLine ? `<span class="t-task">${esc(taskLine)}</span>` : '';
     el.innerHTML = `<span class="t" title="${esc(s.title)}">
         <span class="t-main">${pinMark}${warnMark}${runDot}${esc(s.title)}</span>
         <span class="t-meta">${meta}${failBadge}</span>
         ${preview}
+        ${taskHtml}
       </span>
       <span class="ops">
         <button class="x pin${s.pinned ? ' on' : ''}" data-act="pin" title="${s.pinned ? '取消置顶' : '置顶会话'}" aria-label="${s.pinned ? '取消置顶' : '置顶会话'}">${ico('pin')}</button>

@@ -300,3 +300,21 @@ class RunRegistry:
         return [{"id": r.id, "sid": r.sid, "status": r.status,
                  "kind": r.kind, "started_at": r.started_at,
                  "text_len": r.text_len} for r in runs]
+
+    def recent(self, limit: int = 20) -> list:
+        """跨会话汇总：每会话最近一次运行（含已结束的），按开始时间倒序。
+
+        供 /api/jobs 给工作台任务中心一次取全量，免前端逐会话查 /api/run。
+        只含展示字段，不含 events（回放用 /api/run 单查）。
+        """
+        with self._lock:
+            runs = sorted(self._runs.values(),
+                          key=lambda r: (r.started_at, r.updated_at),
+                          reverse=True)
+        out = []
+        for r in runs[:max(1, int(limit))]:
+            out.append({"id": r.id, "sid": r.sid, "status": r.status,
+                        "kind": r.kind, "started_at": r.started_at,
+                        "finished_at": r.finished_at, "text_len": r.text_len,
+                        "action": r.action})
+        return out

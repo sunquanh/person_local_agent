@@ -184,7 +184,7 @@ class BatchRunner:
         return job
 
     def create(self, name: str, template: str, files: list,
-               preview: bool = False) -> dict:
+               preview: bool = False, sid: str = '') -> dict:
         name = str(name or '').strip() or f'批量作业 {time.strftime("%m-%d %H:%M")}'
         template = str(template or '').strip()
         if not template:
@@ -229,6 +229,7 @@ class BatchRunner:
             'template': template,
             'files': files,
             'preview': bool(preview),
+            'sid': str(sid or '')[:128],
             'status': 'running',
             'note': '',
             'created_at': now,
