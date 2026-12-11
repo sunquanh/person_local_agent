@@ -300,7 +300,7 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 .msg.bot .typing{display:inline-block;width:8px;height:17px;background:var(--accent);
   animation:blink .9s infinite;vertical-align:middle;margin-left:var(--sp-2);border-radius:var(--r-xs)}
 /* 首 token 等待提示：离线大模型 prefill 慢，明确告知「在等，不是卡死」 */
-.wait-tip{margin:var(--sp-8) 0 var(--sp-2);font-size:var(--fs-sm);color:var(--muted)}
+.wait-tip,.think-progress{margin:var(--sp-8) 0 var(--sp-2);font-size:var(--fs-sm);color:var(--muted)}
 .tl-ico svg.ic{width:13px;height:13px;vertical-align:-2px}
 .art-card .kind svg.ic,.attach-chip svg.ic,.att-item svg.ic,.ws-row .ic svg.ic
 {width:15px;height:15px;vertical-align:-2.5px}

@@ -9,6 +9,7 @@
 TURN_EVENTS = {
     "queued",       # 排队中：position
     "think",        # 思考增量：text
+    "think_progress",  # hide 思考心跳：chars（累计字数，不含思考内容）
     "delta",        # 正文增量：text
     "tool_start",   # 工具开始执行：name, args
     "tool",         # 工具执行完成：name, args, ok, result, artifacts

@@ -292,7 +292,8 @@ class Agent:
         self.on_delta = None      # (text)
         self.on_tool = None       # (name, args, ok, result_text, artifacts, ms)
         self.on_tool_start = None  # (name, args) —— 工具开始执行（前端显示"正在…"）
-        self.on_think = None      # (text) 状态提示
+        self.on_think = None      # (text) 状态提示/思考增量（collapse/keep）
+        self.on_think_progress = None  # (chars:int) hide 思考字数心跳，不含内容
         self.on_todo = None       # (items) 任务清单变化
         self.on_ask = None        # (question, options) -> 用户回答（阻塞）
         self._is_sub_agent = False  # 标记是否为子Agent
@@ -375,7 +376,9 @@ class Agent:
         self._timing = {'t0': time.monotonic(), 'gen': 0.0, 'tool': 0.0,
                         'calls': 0, 'ttft': None, 'ctx': {},
                         'call_ttfts': [], 'tool_rounds': 0,
-                        'max_gap': 0.0, 'last_evt': None}
+                        'max_gap': 0.0, 'last_evt': None,
+                        'max_gap_visible': 0.0, 'last_visible_evt': None,
+                        'hidden_reason_chars': 0}
         try:
             return self._run_loop_inner(history, user_input, mode, max_turns)
         finally:
@@ -397,7 +400,8 @@ class Agent:
         log.info(
             '本轮耗时%s model=%s 总=%.2fs 组装=%.3fs(项目指令=%.3f RAG=%.3f '
             '记忆=%.3f 历史=%.3f) 首字=%s 生成=%.2fs 工具=%.2fs '
-            '模型调用=%d次 各段首字=%s 最大停顿=%.1fs 工具往返=%d轮 '
+            '模型调用=%d次 各段首字=%s 最大停顿=%.1fs 可见最大停顿=%.1fs '
+            '含思考最大间隔=%.1fs 隐藏思考=%d字 工具往返=%d轮 '
             '上下文=%d字符/%d条',
             '(子Agent)' if self._is_sub_agent else '',
             getattr(self.llm, 'model', '?'),
@@ -408,7 +412,11 @@ class Agent:
             ('%.2fs' % ttft) if ttft is not None else '无',
             t.get('gen', 0.0), t.get('tool', 0.0), t.get('calls', 0),
             '/'.join('%.1f' % x for x in t.get('call_ttfts') or []) or '无',
-            t.get('max_gap', 0.0), t.get('tool_rounds', 0),
+            # 最大停顿即含思考帧口径（思考帧也算事件）；可见口径只算正文帧。
+            # 可见停顿大而含思考间隔小 = 模型在思考；两者都大 = 真断流/卡住。
+            t.get('max_gap', 0.0), t.get('max_gap_visible', 0.0),
+            t.get('max_gap', 0.0), t.get('hidden_reason_chars', 0),
+            t.get('tool_rounds', 0),
             t.get('ctx_chars', 0), t.get('ctx_msgs', 0))
 
     def _run_loop_inner(self, history, user_input, mode, max_turns):
@@ -453,24 +461,47 @@ class Agent:
             if self.stop_requested():
                 return self._finish(tool_steps, artifacts, stopped=True)
 
-            if self.on_think:
+            hide_thinking = self._thinking_mode() == 'hide'
+            if hide_thinking:
+                # hide 不推状态文本帧，先给一帧字数心跳让界面知道在动
+                if self.on_think_progress:
+                    self.on_think_progress(
+                        self._timing.get('hidden_reason_chars', 0))
+            elif self.on_think:
                 self.on_think(f"思考中…（第 {turn + 1} 轮）")
 
             # 思考内容实时推送
             reasoning_buf = []
 
-            def _note_evt():
+            def _note_evt(kind=None):
                 now = time.monotonic()
                 last = self._timing.get('last_evt')
                 if last is not None:
                     self._timing['max_gap'] = max(
                         self._timing.get('max_gap', 0.0), now - last)
                 self._timing['last_evt'] = now
+                if kind == 'delta':
+                    # 可见口径：只算正文帧间隔（首字前不算停顿，归首字字段）
+                    last_v = self._timing.get('last_visible_evt')
+                    if last_v is not None:
+                        self._timing['max_gap_visible'] = max(
+                            self._timing.get('max_gap_visible', 0.0),
+                            now - last_v)
+                    self._timing['last_visible_evt'] = now
 
             def _on_reason(t):
+                if not t:
+                    return
                 _note_evt()
                 reasoning_buf.append(t)
-                if self.on_think:
+                if hide_thinking:
+                    # 只累计字数报心跳：思考原文绝不经 on_think 出 core，
+                    # 前端拿不到内容，界面也不再零帧假死。
+                    total = self._timing.get('hidden_reason_chars', 0) + len(t)
+                    self._timing['hidden_reason_chars'] = total
+                    if self.on_think_progress:
+                        self.on_think_progress(total)
+                elif self.on_think:
                     self.on_think(t)
 
             _t_call = time.monotonic()
@@ -479,7 +510,7 @@ class Agent:
             def _on_delta(t):
                 if not t:
                     return   # splitter finish 的空帧不算首字（复审建议）
-                _note_evt()
+                _note_evt('delta')
                 if not _first['done']:
                     _first['done'] = True
                     _seg = time.monotonic() - _t_call
@@ -508,8 +539,16 @@ class Agent:
                 self._usage = r['usage']
                 self._refresh_context(messages, actual=self._usage.get('prompt_tokens'))
 
-            if r.get('reasoning') and not reasoning_buf and self.on_think:
-                self.on_think(r['reasoning'])
+            if r.get('reasoning') and not reasoning_buf:
+                if hide_thinking:
+                    # 非流式整包思考兜底：同样只报字数，不推原文
+                    total = (self._timing.get('hidden_reason_chars', 0)
+                             + len(r['reasoning']))
+                    self._timing['hidden_reason_chars'] = total
+                    if self.on_think_progress:
+                        self.on_think_progress(total)
+                elif self.on_think:
+                    self.on_think(r['reasoning'])
 
             if self.stop_requested():
                 return self._finish(tool_steps, artifacts, stopped=True)
@@ -913,6 +952,12 @@ class Agent:
         return ("【项目指令】（用户放在工作台里的规则，优先级高于通用做事方式）\n"
                 + "\n\n".join(parts))
 
+    def _thinking_mode(self) -> str:
+        """模型思考展示模式（llm 已归一化；FakeLLM 等无此属性时按 collapse）。"""
+        m = str(getattr(self.llm, 'thinking', 'collapse') or 'collapse')
+        m = m.strip().lower()
+        return m if m in ('collapse', 'hide', 'keep') else 'collapse'
+
     # ── system prompt：只放静态内容 ─────────────────────────────
     def _build_system(self) -> str:
         """静态系统提示词：角色 / 工作台结构 / 做事方式 / 铁律。
@@ -931,6 +976,13 @@ class Agent:
             numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(self.rules, 1))
             rules_txt = ("\n\n【铁律】（用户设定的必须遵守的规则，任何时候都不得违反）\n"
                          + numbered)
+        # hide 时再教模型输出思考标签只会让它把推理写进正文（界面又不展示），
+        # 直接要求不输出；collapse/keep 才给 <think> 包裹说明。
+        if self._thinking_mode() == 'hide':
+            think_line = "直接给答案，不要输出思考过程，也不要输出任何思考标签。"
+        else:
+            think_line = ("需要展示内部推理时用 <think>...</think> 包裹"
+                          "（标签内不写最终答案），系统会自动折叠展示。")
         return f"""{role_line}
 
 【个人工作台】工作台是用户日常工作的空间（根目录 {self.ws.root}）：
@@ -954,7 +1006,7 @@ class Agent:
 {rules_txt}
 
 【风格】回复用中文，简洁、结构化。办公任务优先用专业文档工具（word/excel/ppt）。
-需要展示内部推理时用  thinking...</think> 包裹（标签内不写最终答案），系统会自动折叠展示。"""
+{think_line}"""
 
     def _build_system_minimal(self, role_line: str) -> str:
         """强模型模式（FreeHand 式极简提示，config prompt.strong_model_mode）。
@@ -962,6 +1014,9 @@ class Agent:
         强模型不需要手把手教做事方式，只留不可推断的本地事实：工作台结构、
         写入白名单、读取边界、产物登记。用户铁律照常追加（那是用户指令，
         不是提示冗余）。默认关，关时与旧版逐字一致。
+        例外：thinking=hide 时追加一句不输出思考过程——极简提示原本对思考
+        只字不提，强模型容易把推理直接写进正文，与用户隐藏思考的设置相悖；
+        一句话的代价换正文干净，collapse/keep 时不追加、保持极简。
         """
         rules_txt = ''
         if self.rules:
@@ -974,6 +1029,8 @@ class Agent:
                 "只能写 outputs/ 或 notes/；可读任意目录（敏感文件会被拦截）。"
                 "简单问答直接答；复杂任务先 todo 列步骤。工具失败看 hint 修复，不要原样重试。"
                 "回复用中文、简洁，说明产物路径。"
+                + ("直接给答案，不要输出思考过程或思考标签。"
+                   if self._thinking_mode() == 'hide' else "")
                 + rules_txt)
 
     # ── 动态上下文：每轮变化的内容 ────────────────────────────

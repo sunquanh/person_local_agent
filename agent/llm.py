@@ -13,7 +13,8 @@
     （vLLM 等内网部署常见，标签可能被流式切片拆开、甚至只有 <think> 没有闭合）
     -> ThinkSplitter 状态机跨 chunk 拆分，思考走 on_reason，正文走 on_delta
   * 无标签正文内思考（模型把"用户希望…让我先分析…"直接写进正文）-> 保守启发式识别
-  * thinking 模式: collapse=思考进折叠块(默认) / hide=彻底隐藏(并请求服务端关闭思考) / keep=原样保留
+  * thinking 模式: collapse=思考进折叠块(默认) / hide=隐藏思考内容(请求服务端关闭思考；
+    on_reason 仍回调供上层计数/心跳，返回 reasoning 为空不落盘) / keep=原样保留
 - 停止：abort() 关闭所有在途连接，任何阶段（建连/等响应头/流式中）都能立即中断
 - 线程安全：每次 chat() 独立状态，可同时被前台对话、后台记忆提取、子 Agent 调用
 - 重试：连接类错误与 5xx 自动重试（默认 1 次），4xx / 用户中止不重试
@@ -325,7 +326,8 @@ class LLMClient:
         返回: {"content": str, "reasoning": str, "tool_calls": [...], "usage": {...}}
         或抛 LLMError（含面向用户的中文信息）。
         on_delta(text)   收到增量正文时回调（可为 None）。
-        on_reason(text)  收到思考内容增量时回调。
+        on_reason(text)  收到思考内容增量时回调（hide 时也回调，由上层决定
+                         推内容还是只推字数心跳；hide 返回的 reasoning 为空）。
 
         重试策略（B9）：指数退避 + 抖动，优先尊重服务端 Retry-After；
         **一旦已经流式输出过内容就不再重试**（重放会导致正文重复）。
@@ -338,7 +340,10 @@ class LLMClient:
                 on_delta(t)
 
         def _r(t):
-            emitted['text'] = True
+            # hide 时思考内容不展示：连接错误后仍可重试（重放不会让正文重复，
+            # 心跳字数只会继续累加）；collapse/keep 已展示思考，不再重试。
+            if self.thinking != 'hide':
+                emitted['text'] = True
             if on_reason:
                 on_reason(t)
 
@@ -397,13 +402,15 @@ class LLMClient:
         token = id(state)
         with self._lock:
             self._live[token] = state
-        want_reason = self.thinking != 'hide'
+        # keep_reason 只决定思考是否保留进返回结果（落盘/回放）；
+        # on_reason 回调与模式无关始终触发，hide 时上层只推字数心跳。
+        keep_reason = self.thinking != 'hide'
         box = {}
 
         def _io():
             try:
                 box['r'] = self._chat_io(conn, req_path, headers, body,
-                                         on_delta, on_reason, want_reason, state)
+                                         on_delta, on_reason, keep_reason, state)
             except Exception as e:
                 box['e'] = e
             finally:
@@ -435,7 +442,7 @@ class LLMClient:
         return box['r']
 
     def _chat_io(self, conn, req_path, headers, body,
-                 on_delta, on_reason, want_reason, state):
+                 on_delta, on_reason, keep_reason, state):
         """实际网络请求 + 解析（在守护线程中运行，可被 abort 中断）。"""
         content_parts = []
         reasoning_parts = []
@@ -449,7 +456,7 @@ class LLMClient:
 
         def _push_reason(t):
             reasoning_parts.append(t)
-            if want_reason and on_reason:
+            if on_reason:
                 on_reason(t)
 
         def _parse_message(msg):
@@ -462,7 +469,7 @@ class LLMClient:
             reasoning = msg.get('reasoning_content') or ''
             if reasoning:
                 reasoning_parts.append(reasoning)
-                if want_reason and on_reason:
+                if on_reason:
                     on_reason(reasoning)
             for tc in (msg.get('tool_calls') or []):
                 fn = tc.get('function', {})
@@ -514,7 +521,7 @@ class LLMClient:
                 r = delta.get('reasoning_content')
                 if r:
                     reasoning_parts.append(r)
-                    if want_reason and on_reason:
+                    if on_reason:
                         on_reason(r)
                 # 内容增量（可能含 <think> 标签 -> 由 splitter 拆分）
                 d = delta.get('content')
@@ -570,7 +577,7 @@ class LLMClient:
                     _parse_message(msg)
                     usage = data.get('usage') or usage
             return self._assemble(content_parts, reasoning_parts, tool_acc, usage,
-                                  keep_reason=want_reason)
+                                  keep_reason=keep_reason)
 
         except socket.timeout:
             raise LLMError("模型响应超时（模型可能已挂起）")

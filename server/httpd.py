@@ -107,6 +107,27 @@ code{color:#9aa6c2;background:#0f1218;padding:1px 5px;border-radius:8px}
 
 
 
+def _think_progress_sender(send, min_interval_s=0.5, min_chars=1000):
+    """hide 思考心跳帧的节流发送器：回调只收到累计字数（int），
+
+    帧里只有 chars、没有任何思考内容。首帧立即发，之后距上帧 >=0.5s
+    或字数新增 >=1000 才再发——长思考期间界面持续有帧，又不刷屏/刷盘。
+    """
+    state = {'t': None, 'chars': 0}
+
+    def _send(chars):
+        chars = int(chars or 0)
+        now = time.monotonic()
+        if (state['t'] is not None and now - state['t'] < min_interval_s
+                and chars - state['chars'] < min_chars):
+            return
+        state['t'] = now
+        state['chars'] = chars
+        send('think_progress', chars=chars)
+
+    return _send
+
+
 def _mcp_status() -> list:
     """MCP 连接状态（B5）：设置页显示，失败只标红不抛错。"""
     try:
@@ -3431,7 +3452,7 @@ class Handler(BaseHTTPRequestHandler):
                     # delta/think 每秒至多存一次，其余帧（tool/result/
                     # error 等）立即存，断流续看最多丢 1 秒增量。
                     _now = time.monotonic()
-                    if (kind not in ('delta', 'think')
+                    if (kind not in ('delta', 'think', 'think_progress')
                             or _now - _last_run_save['t'] >= 1.0):
                         _last_run_save['t'] = _now
                         app.runs.save(current)
@@ -3472,11 +3493,11 @@ class Handler(BaseHTTPRequestHandler):
                 'tool', name=n, args=a, ok=ok, result=r, artifacts=arts, ms=ms)
             agent.on_tool_start = lambda n, a: send('tool_start', name=n, args=a)
             agent.on_todo = lambda items: send('todo', items=items)
-            # thinking=hide 时不推 think 帧（前端不显示思考块）；collapse/keep 正常推送
-            if app.config.get('model', {}).get('thinking', 'collapse') != 'hide':
-                agent.on_think = lambda t: send('think', text=t)
-            else:
-                agent.on_think = None
+            # collapse/keep：思考增量走 think 帧进折叠块。
+            # hide：core 不再把思考原文给 on_think，只回调累计字数，
+            # 这里节流推 think_progress 心跳帧（不含内容），治零帧假死。
+            agent.on_think = lambda t: send('think', text=t)
+            agent.on_think_progress = _think_progress_sender(send)
 
             result_box = {}
             run_t0 = time.monotonic()

@@ -1220,6 +1220,10 @@ class ToolRegistry:
                     ctx=self.ws._ctx,            # 继承同一会话上下文（产物路径一致）
                 )
                 sub._is_sub_agent = True
+                # 子Agent 不继承父级界面回调（默认即 None，显式钉死防心跳帧串扰）
+                sub.on_think = None
+                sub.on_think_progress = None
+                sub.on_delta = None
             except Exception as e:
                 return ToolResult(f"❌ 无法创建子Agent（依赖未初始化）: {e}")
             context = a.get('context', '')

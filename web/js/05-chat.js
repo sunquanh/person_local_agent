@@ -285,6 +285,22 @@ function appendThink(thinkEl, text) {
   pre.textContent += text;    thinkEl.querySelector('summary').innerHTML = `${ico('think')} 思考过程（${pre.textContent.length} 字）`;
 }
 
+// hide 思考心跳状态行：只显示累计字数（后端不发思考内容），原地更新不堆行
+function showThinkProgress(botEl, chars) {
+  let el = botEl.querySelector('.think-progress');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'think-progress';
+    el.setAttribute('role', 'status');
+    botEl.insertBefore(el, botEl.querySelector('.content'));
+  }
+  el.textContent = `思考中…已生成 ${chars || 0} 字（思考内容已隐藏）`;
+}
+function clearThinkProgress(botEl) {
+  const el = botEl.querySelector('.think-progress');
+  if (el) el.remove();
+}
+
 /* ── 发送（SSE 流式）──────────────────────────────────────── */
 // 多请求并发支持：每个 send 各持一个 AbortController；
 // pendingCount 跟踪在跑/在排队的请求数，busy = 还有请求没结束（避免排队请求提前清 busy）。
@@ -634,7 +650,13 @@ function handleFrame(f, botEl, thinkEl, ctx) {
       appendThink(thinkEl, f.text);
       break;
     }
+    case 'think_progress': {
+      // hide 心跳：只有字数、没有思考内容，状态行原地更新
+      showThinkProgress(botEl, f.chars);
+      break;
+    }
     case 'delta':
+      clearThinkProgress(botEl);  // 正文开始，心跳状态行撤掉
       if (state.task && state.task.status !== 'awaiting_confirm'
           && state.task.status !== 'stopping') {
         setTask('running', '正在生成回复');
@@ -642,6 +664,7 @@ function handleFrame(f, botEl, thinkEl, ctx) {
       if (ctx && ctx.onDelta) ctx.onDelta(f.text);
       break;
     case 'tool_start': {
+      clearThinkProgress(botEl);
       const label = (typeof TOOL_LABELS !== 'undefined' && TOOL_LABELS[f.name]) || f.name || '工具';
       setTask('running', `正在${label}`);
       // 工具开始执行：立即出现“⏳ 正在读取 …”，不用等执行完
@@ -676,6 +699,7 @@ function handleFrame(f, botEl, thinkEl, ctx) {
       break;
     }
     case 'result': {
+      clearThinkProgress(botEl);
       if (thinkEl) {
         // 答案就绪：保持折叠 + 保留字数统计；思考块没实质内容（只有"思考中…"占位）时移除
         if (!(thinkEl.querySelector('pre') || {}).textContent.trim()) {
@@ -792,6 +816,7 @@ function handleFrame(f, botEl, thinkEl, ctx) {
       break;
     }
     case 'error': {
+      clearThinkProgress(botEl);
       setTask('failed', String(f.message || '任务失败').slice(0, 120));
       a11ySay('任务出错：' + String(f.message || '').slice(0, 120));
       botEl.querySelectorAll('.tl-row.running').forEach((r) => {

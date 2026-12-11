@@ -481,6 +481,7 @@ class BatchRunner:
         agent.on_tool_start = None
         agent.on_todo = None
         agent.on_think = None
+        agent.on_think_progress = None  # 批量无人看界面，不推心跳帧
         agent.on_ask = None        # 批量不向用户提问（无人应答会卡 180s）
 
         t0 = time.monotonic()
