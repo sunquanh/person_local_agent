@@ -141,6 +141,20 @@ class TestStorePath(unittest.TestCase):
         self.assertEqual(again['theme'], 'dark')
         self.assertEqual(again['last_session'], 'abc')
 
+    def test_fresh_workspace_ui_defaults_to_system_theme(self):
+        # 新鲜工作区无 ui.json：启动解析的主题偏好须是 system（跟随系统），
+        # 而非 light，否则深色系统用户首屏会被定死浅色。
+        ws = self.tmp / '新鲜区'
+        (self.prog / '.workspace-root').write_text(str(ws), encoding='utf-8')
+        launch = prepare_launch(str(self.prog))
+        self.assertFalse(Path(launch.workspace_root, '.agent', 'ui.json').exists())
+        self.assertEqual(load_ui(launch.workspace_root)['theme'], 'system')
+        # 旧 ui.json 缺 theme 键时同样回退到 system，而非 light。
+        agent = Path(launch.workspace_root) / '.agent'
+        (agent / 'ui.json').write_text(json.dumps({'last_session': 'old'}),
+                                        encoding='utf-8')
+        self.assertEqual(load_ui(launch.workspace_root)['theme'], 'system')
+
 
 class TestTurnDiffLines(unittest.TestCase):
     def test_added_changed_and_unchanged(self):

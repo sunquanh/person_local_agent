@@ -4,7 +4,7 @@
 if (location.protocol === 'file:') {
   const pageTitle = document.title;
   document.documentElement.innerHTML = `<style>
-    /* 圆角与主站 app.css 的 token 对齐（--r-xs:8px、--r-sm:10px、--r-md:12px）；独立文档无 :root 可引用，token 值改了同步这里 */
+    /* 圆角与主站 app.css 的 token 对齐（--r-xs:8px、--r-sm:8px、--r-md:12px）；独立文档无 :root 可引用，token 值改了同步这里 */
     body{margin:0;font:14px/1.7 system-ui,"Microsoft YaHei",sans-serif;background:#14161c;color:#e7e9ee}
     #fh{max-width:520px;margin:12vh auto;padding:28px 32px;background:#1c1f27;border:1px solid #3a4150;border-radius:12px}
     h1{font-size:18px;margin:0 0 10px}
@@ -199,30 +199,63 @@ function artIcon(ext) {
   return fileIcon(ext);
 }
 
-/* ── 主题 ─────────────────────────────────────────────────── */
+/* ── 主题 ───────────────────────────────────────────────────
+   偏好三档：'system'（默认，跟随系统）| 'dark' | 'light'，
+   存工作区 ui.json（见 persistUi），浏览器只留同值缓存。
+   生效值由 resolveThemePref（ui-cache.js）算出；系统切换时
+   matchMedia 监听自动跟变（仅偏好为 system 时）。 */
+function getThemePref() {
+  let pref = '';
+  try { pref = localStorage.getItem(uiCacheKey(state.wsRoot, 'theme')) || ''; } catch (e) {}
+  return THEME_PREFS.indexOf(pref) >= 0 ? pref : 'system';
+}
+function systemPrefersDark() {
+  try {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch (e) { return false; }
+}
 function applyTheme() {
-  const dark = localStorage.getItem(uiCacheKey(state.wsRoot, 'theme')) === 'dark';
+  const pref = getThemePref();
+  const dark = resolveThemePref(pref, systemPrefersDark()) === 'dark';
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   const tc = document.querySelector('meta[name="theme-color"]');
   if (tc) tc.setAttribute('content', dark ? '#14161c' : '#f3f4f6');
   const ld = $('#hlLight'), dd = $('#hlDark');
   if (ld) ld.disabled = dark;
   if (dd) dd.disabled = !dark;
+  bindSystemTheme();
   syncThemeBtn();
 }
-/* 顶栏用量条旁的主题按钮 + 设置页按钮：跟着主题一起刷新（一处切换、两处同步） */
+let _themeMqBound = false;
+function bindSystemTheme() {
+  if (_themeMqBound) return;
+  _themeMqBound = true;
+  try {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => { if (getThemePref() === 'system') applyTheme(); };
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  } catch (e) {}
+}
+/* 顶栏用量条旁的主题按钮 + 设置页三段选择：跟着主题一起刷新（一处切换、两处同步） */
 function syncThemeBtn() {
+  const pref = getThemePref();
   const dark = document.documentElement.getAttribute('data-theme') === 'dark';
   const b = $('#btnTheme');
   if (b) {
-    // 主题按钮住在「⋯」菜单里，光秃秃一个图标看不懂，补上文字
-    b.innerHTML = ico(dark ? 'sun' : 'moon') + '<span>' + (dark ? '浅色主题' : '深色主题') + '</span>';
-    b.title = dark ? '当前深色，点击切到浅色' : '当前浅色，点击切到深色';
+    // 主题按钮住在「⋯」菜单里：图标按当前生效值，文字写当前偏好
+    b.innerHTML = ico(dark ? 'sun' : 'moon') + '<span>' + themePrefLabel(pref) + '</span>';
+    b.title = '当前' + themePrefLabel(pref) + '，点击切换';
     b.setAttribute('aria-label', b.title);
   }
   const s = $('#stTheme');
-  if (s) s.innerHTML = ico(dark ? 'moon' : 'sun') +
-    '<span>' + (dark ? '深色' : '浅色') + '</span>';
+  if (s && s.querySelectorAll) {
+    s.querySelectorAll('[data-theme-pref]').forEach((el) => {
+      const on = el.getAttribute('data-theme-pref') === pref;
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
 }
 /* 主题入口：顶栏用量条那一行一键切；设置页 / 命令面板共用同一函数 */
 function cacheUiLocal(patch) {
@@ -276,14 +309,24 @@ async function persistUi(patch) {
   if (msg) toast(msg, true);
   return ok;
 }
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-  applyThemeFrom(cur);
+/* 主题入口：三处共用（顶栏按钮 / 设置页三段选择 / 命令面板）。
+   写缓存 + 立即生效 + 落盘 ui.json；落盘失败 persistUi 会回滚并重刷。 */
+function setThemePref(pref) {
+  if (THEME_PREFS.indexOf(pref) < 0) pref = 'system';
+  applyThemeFrom(pref);
   syncThemeBtn();
-  persistUi({ theme: cur });
-  toast(cur === 'dark' ? '已切到深色' : '已切到浅色');
+  persistUi({ theme: pref });
+  toast('主题：' + themePrefLabel(pref));
+}
+/* 顶栏快捷切换：三档循环 跟随系统 → 浅色 → 深色（THEME_PREFS 的顺序） */
+function toggleTheme() {
+  const order = THEME_PREFS;
+  const cur = getThemePref();
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  setThemePref(next);
 }
 function applyThemeFrom(theme) {
+  if (THEME_PREFS.indexOf(theme) < 0) theme = 'system';
   try { localStorage.setItem(uiCacheKey(state.wsRoot, 'theme'), theme); } catch (e) {}
   applyTheme();
 }

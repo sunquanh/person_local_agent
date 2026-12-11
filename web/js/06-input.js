@@ -367,7 +367,7 @@ function showConfirm(cmd) {
   body.innerHTML = `<p>Agent 请求执行：</p>
     <div class="danger">${esc(cmd)}</div>
     <div class="btns">
-      <button class="btn" id="cfNo">拒绝</button>
+      <button class="btn ghost" id="cfNo">拒绝</button>
       <button class="btn primary" id="cfYes">允许执行</button>
     </div>`;
   openModal();

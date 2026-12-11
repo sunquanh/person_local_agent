@@ -22,7 +22,7 @@
   /* ── 设计尺度 ────────────────────────────────────────────────
      控件/卡片/小标签的圆角、字号、表面色都只取下面这几档。
      以前各处混用 9/10/11/12/13 与 11/11.5/12/12.5/13，看着像拼的。 */
-  --r-xs:8px; --r-sm:10px; --r-md:12px; --r-lg:16px; --r-xl:20px; --r-pill:999px;
+  --r-xs:8px; --r-sm:8px; --r-md:12px; --r-lg:16px; --r-xl:20px; --r-pill:999px;
   /* 阅读栏宽：消息/输入框/欢迎页/各状态条共用，只改这一处 */
   --col-w:880px;
   --fs-cap:11px; --fs-xs:12px; --fs-sm:12.5px; --fs-base:13.5px;
@@ -69,6 +69,11 @@
   --shadow-sm:0 1px 3px rgba(0,0,0,.35);
   --shadow-md:0 10px 34px -10px rgba(0,0,0,.55);
   --shadow-lg:0 22px 60px -16px rgba(0,0,0,.65);
+  /* A Orca 深色：紧凑小字 + 收紧间距与圆角（见 docs/ui-redesign.md） */
+  --fs-sm:12px; --fs-base:13px; --fs-md:14px; --fs-lg:15px;
+  --sp-12:10px; --sp-14:12px; --sp-16:14px; --sp-18:16px; --sp-20:16px;
+  --sp-24:20px; --sp-32:28px;
+  --r-md:10px; --r-lg:14px; --r-xl:16px;
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
@@ -169,6 +174,15 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 .wb-st-err{background:var(--err-tint);color:var(--err-text)}
 .wb-bar{flex:1 1 100%;height:3px;border-radius:var(--r-pill);background:var(--border);overflow:hidden}
 .wb-bar i{display:block;height:100%;background:var(--accent);border-radius:var(--r-pill)}
+.wb-group-label{padding:var(--sp-8) var(--sp-12) var(--sp-2);font-size:var(--fs-xs);font-weight:600;
+  letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+/* 任务项状态彩色圆点：运行中 accent（.run-dot 再叠加脉冲）、已完成 ok、失败 err、其余 muted */
+.wb-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:var(--sp-6);
+  flex:none;vertical-align:1px}
+.wb-dot-run{background:var(--accent)}
+.wb-dot-done{background:var(--ok)}
+.wb-dot-err{background:var(--err)}
+.wb-dot-mut{background:var(--muted)}
 .wb-collapsed #wbList,.wb-collapsed #todoPanel{display:none}
 .wb-collapsed{padding-bottom:0;border-bottom:none}
 /* 左栏里的本轮任务清单（从右栏挪来，id 不变，03-render.js 照旧填） */
@@ -603,7 +617,7 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
   border-color:transparent;font-weight:600;
   box-shadow:0 1px 2px rgba(30,41,90,.12)}
 .btn.primary:hover{background:var(--accent-strong-h);filter:none}
-.btn.danger{background:var(--danger-solid);border-color:transparent;color:#fff}
+.btn.danger{background:var(--danger-solid);border-color:transparent;color:#fff;font-weight:600}
 .btn.danger:hover{background:color-mix(in srgb,var(--err) 85%,#000)}
 .btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
 .btn.ghost:hover{background:var(--panel2);color:var(--text);border-color:transparent}
@@ -630,7 +644,7 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 #modalBody h4{font-size:var(--fs-xs);margin:var(--sp-16) 0 var(--sp-8);border-bottom:1px dashed var(--border);padding-bottom:var(--sp-4);
   color:var(--muted);font-weight:600;letter-spacing:.08em;text-transform:uppercase}
 #modalBody h4:first-child{margin-top:0}
-#modalBody .danger{color:var(--err-text);white-space:pre-wrap;word-break:break-word;background:var(--panel2);
+#modalBody .danger:not(button){color:var(--err-text);white-space:pre-wrap;word-break:break-word;background:var(--panel2);
   padding:var(--sp-10) var(--sp-12);border-radius:var(--r-md);border-left:3px solid var(--err);
   font-family:ui-monospace,Consolas,monospace;font-size:var(--fs-sm)}
 #modalBody .btns{display:flex;gap:var(--sp-10);justify-content:flex-end;margin-top:var(--sp-16);flex-wrap:wrap}
@@ -648,6 +662,13 @@ svg.ic{width:1.05em;height:1.05em;display:inline-block;vertical-align:-.16em;fle
 .cd-text{white-space:pre-wrap;word-break:break-word;font-size:var(--fs-base);color:var(--text);margin:var(--sp-2) 0}
 #modalBody .tag{background:var(--accent-tint);color:var(--accent-h);border-radius:var(--r-md);padding:1px var(--sp-8);
   font-size:var(--fs-cap);display:inline-flex;align-items:center;gap:var(--sp-4);font-weight:500}
+
+/* ── 设置页三段选择（主题：跟随系统 / 浅色 / 深色）── */
+.seg{display:inline-flex;gap:2px;background:var(--panel3);border:1px solid var(--border);
+  border-radius:var(--r-sm);padding:2px}
+.seg .btn{border-color:transparent;background:transparent;box-shadow:none}
+.seg .btn.on{background:var(--panel);color:var(--text);border-color:var(--border);
+  box-shadow:var(--shadow-sm)}
 
 /* ── 记忆库 ── */
 .mem-filter{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp-8);align-items:center;margin-bottom:var(--sp-12)}

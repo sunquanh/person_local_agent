@@ -46,7 +46,7 @@ function renderMemory() {
     <div id="mfAddForm" class="hidden">
       <textarea id="mfNewText" rows="2" placeholder="要记住的内容…"></textarea>
       <label class="mode"><input type="checkbox" id="mfNewImp"> 标记为重要</label>
-      <div class="btns"><button class="btn" id="mfAddCancel">取消</button>
+      <div class="btns"><button class="btn ghost" id="mfAddCancel">取消</button>
       <button class="btn primary" id="mfAddSave">保存</button></div>
     </div>
     <h4>关键事实（${state_mem.facts.length}）</h4>`;
@@ -146,7 +146,7 @@ function renderMemory() {
       const old = item.querySelector('.ct').textContent;
       item.innerHTML = `<div class="mem-edit">
         <textarea rows="2" aria-label="编辑记忆内容">${esc(old)}</textarea>
-        <div class="btns"><button class="btn" id="edCancel">取消</button>
+        <div class="btns"><button class="btn ghost" id="edCancel">取消</button>
         <button class="btn primary" id="edSave">保存</button></div></div>`;
       item.querySelector('#edCancel').onclick = () => renderMemory();
       item.querySelector('#edSave').onclick = async () => {
@@ -447,8 +447,12 @@ $('#btnSettings').onclick = async () => {
     <h4>外观</h4>
     <div class="tree-toolbar">
       <span class="muted">主题</span>
-      <button class="btn small" id="stTheme">${document.documentElement.getAttribute('data-theme') === 'dark' ? ico('moon') + ' 深色' : ico('sun') + ' 浅色'}</button>
-      <span class="muted">点一下在深/浅色间切换（立即生效，记在本机）</span>
+      <div class="seg" id="stTheme" role="group" aria-label="主题">
+        <button class="btn small" data-theme-pref="system">${ico('globe')} 跟随系统</button>
+        <button class="btn small" data-theme-pref="light">${ico('sun')} 浅色</button>
+        <button class="btn small" data-theme-pref="dark">${ico('moon')} 深色</button>
+      </div>
+      <span class="muted">立即生效，记在工作区（换机器跟着走）</span>
     </div>
     <details class="logs-box"><summary>${ico('log')} 查看最近日志</summary>
       <pre id="stLogView">展开后加载…</pre></details>
@@ -547,7 +551,7 @@ $('#btnSettings').onclick = async () => {
     </div>
     <div class="btns">
       <button class="btn primary" id="stSave">${ico('save')} 保存并应用</button>
-      <button class="btn" id="stClose">关闭</button>
+      <button class="btn ghost" id="stClose">关闭</button>
     </div>`;
   $('#stRag').checked = !!(d.rag || {}).enabled;
   $('#stTopK').value = String((d.rag || {}).top_k || 4);
@@ -626,8 +630,14 @@ $('#btnSettings').onclick = async () => {
     state.settingsTab = null;
     if (want) want.click();
   }
-  const themeBtn = $('#stTheme');
-  if (themeBtn) themeBtn.onclick = toggleTheme;
+  // 设置页主题三段选择：点哪档就切哪档（setThemePref 落盘 ui.json）
+  const themeSeg = $('#stTheme');
+  if (themeSeg) {
+    themeSeg.querySelectorAll('[data-theme-pref]').forEach((el) => {
+      el.onclick = () => setThemePref(el.getAttribute('data-theme-pref'));
+    });
+    syncThemeBtn();
+  }
   // 办公依赖：检测（版本/来源）+ 一键安装。点安装先把将执行的完整
   // 命令给用户确认，确认后才发请求——绝不自动联网（见 agent/deps.py）。
   let depsPlan = null;

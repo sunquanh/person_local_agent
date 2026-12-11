@@ -86,6 +86,28 @@ function wbCollectTasks(d, sessions) {
   }
   return out;
 }
+/* 左栏状态分组（Orca 思路）：运行中 / 已完成 / 闲置。
+   运行中：running、queued、stopping；已完成：done；其余进闲置。
+   空组不返回；组内沿用 wbSortTasks 的顺序（运行中置顶 + 时间倒序）。 */
+const WB_GROUPS = [
+  { key: 'running', label: '运行中' },
+  { key: 'done', label: '已完成' },
+  { key: 'idle', label: '闲置' },
+];
+function wbGroupOf(it) {
+  if (!it) return 'idle';
+  if (it.status === 'running' || it.status === 'queued' || it.status === 'stopping') return 'running';
+  if (it.status === 'done') return 'done';
+  return 'idle';
+}
+function wbGroupTasks(items) {
+  const sorted = wbSortTasks(items);
+  const groups = WB_GROUPS.map((g) => ({ key: g.key, label: g.label, items: [] }));
+  for (const it of sorted) {
+    groups.find((g) => g.key === wbGroupOf(it)).items.push(it);
+  }
+  return groups.filter((g) => g.items.length);
+}
 /* 运行中置顶，其余按时间倒序 */
 function wbSortTasks(items) {
   return (items || []).slice().sort((a, b) => {
@@ -123,7 +145,7 @@ function wbItemHtml(it, sessions) {
   return `<button type="button" class="wb-item${running ? ' running' : ''}" ` +
     `data-kind="${esc(it.kind)}" data-id="${esc(it.id)}" data-sid="${esc(it.sid)}" ` +
     `title="${esc(it.name)}">` +
-    (running ? '<span class="run-dot" title="正在运行"></span>' : '') +
+    `<span class="wb-dot wb-dot-${wbStClass(it.status)}${running ? ' run-dot' : ''}" title="${esc(st)}"></span>` +
     `<span class="wb-main"><span class="wb-name">${esc(it.name)}</span>` +
     `<span class="wb-meta">${esc(meta)}</span></span>` +
     `<span class="wb-st wb-st-${wbStClass(it.status)}">${esc(st)}</span>` +
@@ -145,11 +167,20 @@ function renderWorkbench(d) {
   const box = $('#wbList');
   if (box) {
     const items = wbSortTasks(wbCollectTasks(d, sessions));
-    const shown = items.slice(0, 20);
-    box.innerHTML = shown.length
-      ? shown.map((it) => wbItemHtml(it, sessions)).join('') +
-        (items.length > shown.length
-          ? `<div class="muted wb-more">共 ${items.length} 个任务，仅显示最新 ${shown.length} 个</div>` : '')
+    const groups = wbGroupTasks(items);
+    let shown = 0;
+    let html = '';
+    for (const g of groups) {
+      const rest = 20 - shown;
+      if (rest <= 0) break;
+      const slice = g.items.slice(0, rest);
+      shown += slice.length;
+      html += `<div class="wb-group-label">${esc(g.label)} · ${g.items.length}</div>` +
+        slice.map((it) => wbItemHtml(it, sessions)).join('');
+    }
+    box.innerHTML = shown
+      ? html + (items.length > shown
+          ? `<div class="muted wb-more">共 ${items.length} 个任务，仅显示最新 ${shown} 个</div>` : '')
       : '<div class="muted wb-empty">暂无任务</div>';
   }
   const cnt = $('#wbCount');
@@ -211,5 +242,6 @@ if (typeof module !== 'undefined' && module.exports) {
     wbBatchCounts, wbCollectTasks, wbSortTasks, wbStatusText,
     wbTimeEpoch, wbTimeLabel, wbSessionLineFor, wbSessionTitle,
     wbItemHtml, renderWorkbench, wbSessionLine,
+    wbGroupTasks, wbGroupOf, WB_GROUPS,
   };
 }

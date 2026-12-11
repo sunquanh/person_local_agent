@@ -288,7 +288,7 @@ function promptDialog(title, value) {
     $('#modalBody').innerHTML = `
       <input type="text" id="pdInput" value="${esc(value)}" placeholder="输入新名称">
       <div class="btns">
-        <button class="btn" id="pdCancel">取消</button>
+        <button class="btn ghost" id="pdCancel">取消</button>
         <button class="btn primary" id="pdOk">确定</button>
       </div>`;
     openModal();
@@ -310,8 +310,8 @@ function confirmDialog(title, text, onOk, okLabel) {
   $('#modalBody').innerHTML = `
     <p class="cd-text">${esc(text)}</p>
     <div class="btns">
-      <button class="btn" id="cdNo">取消</button>
-      <button class="btn primary danger" id="cdYes">${esc(okLabel || '删除')}</button>
+      <button class="btn ghost" id="cdNo">取消</button>
+      <button class="btn danger" id="cdYes">${esc(okLabel || '删除')}</button>
     </div>`;
   openModal();
   $('#cdYes').onclick = () => { closeModal(); onOk(); };

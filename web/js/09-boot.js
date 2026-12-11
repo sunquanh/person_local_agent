@@ -185,9 +185,8 @@ function openRememberedSession() {
   }
 }
 function applyCachedUi() {
-  let theme = '';
-  try { theme = localStorage.getItem(uiCacheKey(state.wsRoot, 'theme')) || ''; } catch (e) {}
-  if (theme === 'dark' || theme === 'light') applyTheme();
+  // 无缓存时默认跟随系统（applyTheme 里偏好缺省即 system）
+  applyTheme();
   let sb = 0;
   try { sb = +(localStorage.getItem(uiCacheKey(state.wsRoot, 'sb-w')) || 0); } catch (e) {}
   if (sb) document.body.style.setProperty('--sb-w', sb + 'px');
@@ -201,7 +200,7 @@ fetch('/api/health').then((r) => r.json()).then((d) => {
   });
 }).then((ui) => {
   if (!ui || typeof ui !== 'object') return;
-  if (ui.theme === 'dark' || ui.theme === 'light') applyThemeFrom(ui.theme);
+  if (ui.theme === 'dark' || ui.theme === 'light' || ui.theme === 'system') applyThemeFrom(ui.theme);
   if (ui.last_session) cacheUiLocal({ last_session: ui.last_session });
   const w = ui.panel_widths || {};
   if (w.sb) document.body.style.setProperty('--sb-w', Number(w.sb) + 'px');

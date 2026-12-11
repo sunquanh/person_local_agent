@@ -234,7 +234,7 @@ _UI_KEYS = ('theme', 'last_session', 'model_overrides', 'panel_widths')
 
 def _blank_ui():
     return {
-        'theme': 'light',
+        'theme': 'system',
         'last_session': '',
         'model_overrides': {},
         'panel_widths': {},
