@@ -635,11 +635,18 @@ class ToolRegistry:
             err = _decode(err_b)
             body = out + (("\n[stderr]\n" + err) if err.strip() else '')
             body = body.strip() or "(无输出)"
-            if timed_out:
-                return ToolResult(f"⏱️ 命令执行超时（>{timeout}s）已终止：{cmd}")
-            # 长输出截断（避免一次命令把上下文打爆）
+            # 长输出截断（避免一次命令把上下文打爆）：保留头尾各半。
+            # stderr 拼在 body 尾部、traceback 关键行也在末尾，只截头部
+            # （旧 body[:8000]）会把报错整段丢掉；保尾能留住 stderr，
+            # 保头能留住命令开头输出，总长仍约 8000。
             if len(body) > 8000:
-                body = body[:8000] + f"\n…(输出共 {len(body)} 字符，已截断)"
+                body = (body[:4000]
+                        + f"\n…(输出共 {len(body)} 字符，中间已截断)…\n"
+                        + body[-4000:])
+            if timed_out:
+                # 超时也要带回已产生的输出，否则无法判断卡在哪一步
+                return ToolResult(
+                    f"⏱️ 命令执行超时（>{timeout}s）已终止：{cmd}\n{body}")
             if proc.returncode != 0:
                 # 非零退出必须带 ❌ 前缀：core._exec_one 只看此前缀定 ok，
                 # 否则连续失败计数被清零、熔断永不触发。

@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 from pathlib import Path
@@ -776,6 +777,9 @@ class Workspace:
                 st = (self.root / rel).stat()
             except Exception:
                 return {}
+        if not stat.S_ISREG(st.st_mode):
+            # ''/'.'/已存在目录 stat 能成功，但不是产物文件，不认
+            return {}
         ext = Path(rel).suffix.lower().lstrip('.')
         return {
             "rel": rel,

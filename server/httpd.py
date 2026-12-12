@@ -4263,15 +4263,20 @@ def serve(config: dict, host: str = None, port: int = None, config_path: str = N
     app = AgentServer(config, config_path=config_path, program_dir=program_dir,
                       also_config_path=also_config_path)
     bind_host = host or config.get('server', {}).get('host', '127.0.0.1')
-    bind_port = port or int(config.get('server', {}).get('port', 8080))
+    # port=0 是显式要求系统分配临时端口，不能用 `port or ...` 当未传
+    # 回落到 config 端口；只有 port=None 才读 config。
+    bind_port = port if port is not None else int(
+        config.get('server', {}).get('port', 8080))
 
     # 端口冲突时自动尝试递增端口（+1..+19），而不是直接崩溃
     # WinError 10048 = 地址已被使用 / WinError 10013 = 权限拒绝（Hyper-V 端口保留）
+    # 例外：bind_port=0 只试一次（系统分配），递增会去试 1..19 特权端口。
+    candidates = [0] if bind_port == 0 else range(bind_port, bind_port + 20)
     tried = []
     last_err = None
     server = None
     bound_port = None
-    for p in range(bind_port, bind_port + 20):
+    for p in candidates:
         try:
             server = AgentHTTPServer((bind_host, p), Handler)
             bound_port = p
@@ -4281,6 +4286,10 @@ def serve(config: dict, host: str = None, port: int = None, config_path: str = N
             tried.append(p)
             continue
     if server is None:
+        if bind_port == 0:
+            raise RuntimeError(
+                f"系统分配临时端口失败（错误：{last_err}）。"
+                f"请用 --port 指定其他端口。已尝试：{tried}")
         raise RuntimeError(
             f"端口 {bind_port}-{bind_port + 19} 全部不可用（最后一次错误：{last_err}）。"
             f"请用 --port 指定其他端口，或关闭占用端口的程序。已尝试：{tried}")
@@ -4307,7 +4316,7 @@ def serve(config: dict, host: str = None, port: int = None, config_path: str = N
     app._bind_host = bind_host
     app._bind_port = bound_port
     app.start_exit_watchdog()
-    if bound_port != bind_port:
+    if bind_port and bound_port != bind_port:
         print(f"[WARN] 端口 {bind_port} 被占用，已改用 {bound_port}")
     _print_banner(app, bind_host, bound_port)
     return server
